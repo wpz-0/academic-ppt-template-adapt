@@ -92,6 +92,10 @@ def main():
         if (work / "png").resolve() != (out / "png").resolve():
             shutil.copytree(str(work / "png"), str(out / "png"), dirs_exist_ok=True)
         moved["png"] = "png/"
+        # overview sheets: a few images instead of one view per slide for the visual check
+        steps.append(run("contact_sheet.py", ["--png-dir", str(out / "png"), "--out", str(out / "contact")]))
+        if any((out / "contact").glob("contact-*.png")):
+            moved["contact_sheets"] = "contact/"
     C.save_json(plan, out / "content_plan.json")
     # ---- structured result
     evidence_map, slides, uncertainty = [], [], list(plan.get("uncertainty") or [])
