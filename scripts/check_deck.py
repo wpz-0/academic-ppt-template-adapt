@@ -198,6 +198,8 @@ def main():
     unknown = [f for f in sorted(faces) if C.font_installed(f) is False]
     if unknown:
         warn.append("typefaces not installed here (export may substitute): %s" % unknown)
+    if C.cjk_font_installed() is False and any(C.is_cjk(c) for t in all_text for c in t):
+        warn.append("no East-Asian typeface is installed here: Chinese text may render as empty boxes")
     ladder = {k: sorted(set(v)) for k, v in sizes.items() if v}
     spread = {k: (max(v) - min(v)) for k, v in sizes.items() if v}
     if spread.get("title", 0) > 8:

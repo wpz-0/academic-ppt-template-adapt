@@ -14,7 +14,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -153,6 +152,10 @@ def main():
             paths = sorted(str(p) for p in pngdir.glob("*.PNG")) + sorted(str(p) for p in pngdir.glob("*.png"))
         rep["png_count"] = len(paths)
         rep["png_engine"] = used or ("powerpoint" if paths else None)
+        if used:   # the PDF was rendered by a library: drop PowerPoint's own duplicate PNGs
+            for extra in pngdir.glob("*.png"):
+                if str(extra) not in paths:
+                    extra.unlink()
         fitz = C._fitz()
         if fitz:
             try:
@@ -170,6 +173,8 @@ def main():
                 rep["pdf_images_per_page"] = imgs
             except Exception as e:
                 rep["messages"].append("PDF inspection failed: %s" % e)
+        # page count must not depend on PyMuPDF being installed
+        rep["pdf_pages"] = rep.get("pdf_pages") or C.pdf_page_count(pdf)
         declared = pptx_fonts(deck)
         embedded = C.pdf_fonts(pdf)
         rep["pptx_fonts"] = declared
