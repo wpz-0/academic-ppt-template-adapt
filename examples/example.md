@@ -18,12 +18,18 @@ python scripts/run_pipeline.py --template demo_inputs/template.pptx \
     --plan demo_inputs/content_plan.json --out demo_output --work demo_work
 ```
 
+不想手写 JSON 时，可以先写行式大纲再转换（格式见 [../references/outline-format.md](../references/outline-format.md)）：
+
+```bash
+python scripts/make_plan.py outline.txt --out content_plan.json
+```
+
 ## 3. 示例输出
 
-在开发机上的一次实际运行（Windows，导出引擎为 PowerPoint；评测环境通常为 LibreOffice）：
+在开发机上的一次实际运行（Windows，导出引擎为 PowerPoint；评测环境通常为 LibreOffice）。下面这段输出来自一份 8 页的大纲，内容与数字均为示意：
 
 ```text
-RESULT COMPLETE case=demo-example slides=8 pptx=True pdf=True png=8 checks=warn (12s)
+RESULT COMPLETE case=outline-test slides=8 pptx=True pdf=True png=8 checks=warn (89s)
 ```
 
 目录内容：
@@ -33,6 +39,7 @@ demo_output/
   deck.pptx              可编辑演示文稿（8 页，全部绑定模板版式）
   deck.pdf               导出件
   png/slide-001..008.png 逐页渲染图
+  contact/contact-01.png 整册缩略总览（每张 6 页，8 页为 2 张）
   content_plan.json      本次使用的计划
   checks.json            核验结果（通过项、警告、失败项）
   build_report.json      每页使用的版式、字号、图片、标记
@@ -45,7 +52,7 @@ demo_output/
 
 ```json
 {
-  "case_id": "demo-example",
+  "case_id": "outline-test",
   "status": "complete",
   "pptx": "deck.pptx",
   "pdf": "deck.pdf",

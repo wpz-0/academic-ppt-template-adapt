@@ -32,6 +32,7 @@
 | `body_para` | 否 | 一段连贯文字（与 `bullets` 二选一） |
 | `columns` | 否 | 2～3 栏对照：`[{"heading": "...", "bullets": ["..."]}]` |
 | `figure` | 否 | `{"path": "...", "fig_id": "Fig. 3", "caption": "...", "source": "p.5, Fig. 3", "fit": "contain"}`；`fit` 可选 `contain`（默认，等比完整显示）或 `fill`（铺满并对称裁切） |
+| `figures` | 否 | 图对象数组（同 `figure` 的字段），2～3 张并排；写了 `figures` 时忽略 `figure` |
 | `table` | 否 | `{"header": ["...", "..."], "rows": [["..."], ...]}` |
 | `takeaway` | 否 | 页底一句话结论条 |
 | `notes` | 建议 | 讲稿（每页 60～150 字） |
@@ -42,7 +43,9 @@
 | `replace` | 否 | 按形状名替换模板页上的固定文字：`{"形状名": "新文字"}` |
 | `extra` | 否 | 按占位符序号填入：`{"2": "文字"}` |
 
-组合规则：`figure` + `bullets` → 左文右图；`figure` 单独 → 大图 + 图注 + 来源；`table`、`columns` 各占满正文区。同一页只写其中一组，内容多就拆页。
+组合规则：`figure` + `bullets` → 左文右图；`figure` 单独 → 大图 + 图注 + 来源；`figures` → 多图并排（有要点时图占上方 56%，要点在下方）；`table`、`columns` 各占满正文区。同一页只写其中一组，内容多就拆页。
+
+不想手写 JSON 时，可以改写行式大纲再转换，格式见 [outline-format.md](outline-format.md)。
 
 ## 3. 写作规则
 
