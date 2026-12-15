@@ -398,6 +398,14 @@ def font_installed(name):
     return False
 
 
+def cjk_font_installed():
+    """True/False when discovery works, None when the font list is unknown."""
+    fams = installed_font_families()
+    if not fams:
+        return None
+    return any(_looks_cjk(f) for f in fams)
+
+
 def _looks_cjk(name):
     low = (name or "").lower()
     return any(is_cjk(c) for c in name) or any(
@@ -457,7 +465,7 @@ def _fitz():
 
 
 def pdf_pages_text(pdf):
-    """List of per-page text (PyMuPDF first, pdftotext fallback)."""
+    """List of per-page text (PyMuPDF, pdftotext, pypdf; [] if none is available)."""
     fitz = _fitz()
     if fitz:
         try:
@@ -468,7 +476,34 @@ def pdf_pages_text(pdf):
     if shutil.which("pdftotext"):
         r = subprocess.run(["pdftotext", "-layout", str(pdf), "-"], capture_output=True)
         return r.stdout.decode("utf-8", "replace").split("\f")
+    try:
+        import pypdf  # pure Python, optional
+        with open(str(pdf), "rb") as fh:
+            return [(p.extract_text() or "") for p in pypdf.PdfReader(fh).pages]
+    except Exception:
+        pass
     return []
+
+
+def pdf_page_count(pdf):
+    """Number of pages: PyMuPDF -> pypdf -> '/Type /Page' scan (None when unknown)."""
+    fitz = _fitz()
+    if fitz:
+        try:
+            with fitz.open(str(pdf)) as doc:
+                return doc.page_count
+        except Exception:
+            pass
+    try:
+        import pypdf  # pure Python, optional
+        with open(str(pdf), "rb") as fh:
+            return len(pypdf.PdfReader(fh).pages)
+    except Exception:
+        pass
+    try:
+        return len(re.findall(rb"/Type\s*/Page(?![sA-Za-z])", Path(pdf).read_bytes()))
+    except OSError:
+        return None
 
 
 def pdf_to_png(pdf, outdir, dpi=110):
@@ -487,13 +522,45 @@ def pdf_to_png(pdf, outdir, dpi=110):
             return paths, "pymupdf"
         except Exception:
             pass
-    if shutil.which("pdftoppm"):
-        r = subprocess.run(["pdftoppm", "-r", str(dpi), "-png", str(pdf), str(outdir / "slide")],
-                           capture_output=True, timeout=300)
-        import glob
-        paths = sorted(glob.glob(str(outdir / "slide*.png")))
-        return paths, "pdftoppm" if paths else None
+    import glob
+    for name, args in (
+        ("pdftoppm", ["pdftoppm", "-r", str(dpi), "-png", str(pdf), str(outdir / "page")]),
+        ("mutool", ["mutool", "draw", "-r", str(dpi), "-o", str(outdir / "page-%03d.png"), str(pdf)]),
+        ("gs", ["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=png16m", "-r" + str(dpi),
+                    "-sOutputFile=" + str(outdir / "page-%03d.png"), str(pdf)])):
+        tool = shutil.which(args[0])
+        if not tool:
+            continue
+        try:
+            subprocess.run([tool] + args[1:], capture_output=True, timeout=300)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        paths = sorted(glob.glob(str(outdir / "page*.png")))
+        if paths:
+            return _name_pages(paths, outdir), name
+    try:
+        import pypdfium2  # optional wheel, no external tools needed
+        pages = []
+        with pypdfium2.PdfDocument(str(pdf)) as doc:
+            for i, page in enumerate(doc):
+                p = outdir / ("slide-%03d.png" % (i + 1))
+                page.render(scale=dpi / 72.0).to_pil().save(str(p))
+                pages.append(str(p))
+        return pages, "pypdfium2"
+    except Exception:
+        pass
     return [], None
+
+
+def _name_pages(paths, outdir):
+    """pdftoppm / mutool / gs names vary with the page count: make them slide-NNN.png."""
+    out = []
+    for i, p in enumerate(paths, 1):
+        t = outdir / ("slide-%03d.png" % i)
+        if Path(p) != t:
+            Path(p).replace(t)
+        out.append(str(t))
+    return out
 
 
 def pdf_fonts(pdf):
