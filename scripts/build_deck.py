@@ -21,7 +21,7 @@ import common as C  # noqa: E402
 try:
     from pptx import Presentation
     from pptx.dml.color import RGBColor
-    from pptx.enum.text import MSO_AUTO_SIZE, PP_ALIGN
+    from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
     from pptx.opc.constants import RELATIONSHIP_TYPE as RT
     from pptx.util import Emu, Pt
 except ImportError:  # pragma: no cover
@@ -81,6 +81,9 @@ def validate_plan(plan):
         fig = s.get("figure")
         if fig is not None and not isinstance(fig, dict):
             errs.append("slides[%d]: 'figure' must be an object {path, fig_id, caption, source}" % i)
+        for f in (s.get("figures") or []):
+            if not isinstance(f, dict) or not f.get("path"):
+                errs.append("slides[%d]: every item of 'figures' needs at least a 'path'" % i)
     return errs
 
 
@@ -257,7 +260,7 @@ class Builder(object):
         self.muted = C.darken_until(self.clr.get("dk2", "595959"), self.bg, 4.5)
         # type ladder caps (upper bounds; the template may inherit smaller sizes)
         wide = prs.slide_width >= int(12 * C.IN)
-        self.cap_title, self.cap_body = (32, 20) if wide else (26, 16)
+        self.cap_title, self.cap_body = (36, 24) if wide else (28, 18)
         self.substitutions = {}
         self.installed = C.installed_font_families()
         self.discovery = bool(self.installed)
@@ -640,9 +643,10 @@ class Builder(object):
         body_para = spec.get("body_para")
         cols = spec.get("columns")
         fig = spec.get("figure")
+        figs = [f for f in (spec.get("figures") or []) if isinstance(f, dict) and f.get("path")]
         table = spec.get("table")
         take = spec.get("takeaway")
-        if not (bullets or body_para or cols or fig or table):
+        if not (bullets or body_para or cols or fig or table or figs):
             return
         body_ph, box = self.content_box(slide, used)
         l, t, w, h = box
@@ -667,6 +671,19 @@ class Builder(object):
             self.add_table(slide, table, (l, t, w, h), rep, idx)
         elif cols:
             self.add_columns(slide, cols, (l, t, w, h), rep, idx, body_ph)
+        elif len(figs) > 1:  # several figures side by side (max 3), optional bullets below
+            if body_ph is not None and not text_of(body_ph).strip():
+                self.drop_placeholder(body_ph, rep)
+            n, gap = min(len(figs), 3), int(0.25 * C.IN)
+            fh = h if not bullets else int(h * 0.56)
+            cw = (w - gap * (n - 1)) // n
+            for k, f in enumerate(figs[:n]):
+                self.add_figure(slide, f, (l + k * (cw + gap), t, cw, fh), rep, idx)
+            if bullets:
+                self.add_bullets(slide, None, bullets, (l, t + fh + int(0.1 * C.IN), w, h - fh - int(0.1 * C.IN)),
+                                 rep, idx)
+            if len(figs) > n:
+                rep["flags"].append("%d figures dropped (max 3 side by side)" % (len(figs) - n))
         elif fig and bullets:
             gap = int(0.25 * C.IN)
             lw = int(w * 0.44)
@@ -681,6 +698,11 @@ class Builder(object):
         if take:
             self.add_takeaway(slide, str(take), (l, t + h + int(0.08 * C.IN), w, int(0.55 * C.IN)),
                               rep, idx)
+
+    def center_if_short(self, shape, fit):
+        """A short list sits in the vertical middle of its area instead of hugging the top."""
+        if fit["need_pt"] <= 0.6 * fit["avail_pt"]:
+            shape.text_frame.vertical_anchor = MSO_ANCHOR.MIDDLE
 
     def title_size(self, idx):
         """Fitted title size of slide `idx` (body must stay clearly smaller)."""
@@ -701,6 +723,7 @@ class Builder(object):
             set_text_keep_style(body_ph, items)
             lad = C.ladder(start, 12)
             fit = C.fit_shape(body_ph, lad, self.log, "build", idx, "body")
+            self.center_if_short(body_ph, fit)
             rep["fonts"]["body"] = fit["size"]
             self.body_sizes.append(fit["size"])
         else:
@@ -712,11 +735,13 @@ class Builder(object):
                 tf = body_ph.text_frame
                 tf.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
                 fit = C.fit_shape(body_ph, C.ladder(start, 12), self.log, "build", idx, "body")
+                self.center_if_short(body_ph, fit)
                 rep["fonts"]["body"] = fit["size"]
                 self.body_sizes.append(fit["size"])
             else:
-                _, fit = self.add_textbox(slide, box, items, min(18, self.cap_body), bullets=plain,
-                                         role="body", idx=idx)
+                tb, fit = self.add_textbox(slide, box, items, min(18, self.cap_body), bullets=plain,
+                                          role="body", idx=idx)
+                self.center_if_short(tb, fit)
                 rep["fonts"]["body"] = fit["size"]
                 self.body_sizes.append(fit["size"])
                 rep["flags"].append("body placed by textbox (no body placeholder)")
@@ -739,8 +764,9 @@ class Builder(object):
             x = l + i * (cw + gap)
             lines = [str(col.get("heading", ""))]
             lines += [str(b) for b in col.get("bullets", [])]
-            tb, fit = self.add_textbox(slide, (x, t, cw, h), lines, 16, bullets=True, bullets_from=1,
-                                       bold_first=True, role="body", idx=idx)
+            tb, fit = self.add_textbox(slide, (x, t, cw, h), lines, min(18, self.cap_body), bullets=True,
+                                       bullets_from=1, bold_first=True, role="body", idx=idx)
+            self.center_if_short(tb, fit)
             for r in tb.text_frame.paragraphs[0].runs:
                 r.font.color.rgb = RGBColor.from_string(acc)
                 r.font.size = Pt(max(fit["size"] + 2, 16))
@@ -920,7 +946,7 @@ class Builder(object):
             if i not in keep:
                 delete_slide(prs, i)
             else:
-                log.add("finalise", i, "original_slide_kept", "template slide %d kept" % i)
+                log.add("finalise", i + 1, "original_slide_kept", "template slide %d kept" % (i + 1))
         if keep:
             log.add("finalise", None, "kept_slides_first",
                     "kept template slides stay first: %s" % keep)
@@ -990,6 +1016,9 @@ def main():
     status = "partial" if (b.report["errors"] or any(
         f.endswith("overflow") or "overflow at" in f for s in b.report["slides"] for f in s["flags"])) else "built"
     b.report["status"] = status
+    for it in b.log.items:  # slide numbers are 1-based, like every other record
+        if isinstance(it["slide"], int) and it["step"] in ("build", "fonts", "layout"):
+            it["slide"] += 1
     b.log.save()
     C.save_json(b.report, b.out / "build_report.json")
     print("BUILD %s: %d slides -> %s" % (status.upper(), b.report.get("slide_count", 0), b.out / "deck.pptx"))
