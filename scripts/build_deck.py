@@ -1,1033 +1,712 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Build an editable deck from a content plan, reusing the template's real
-masters / layouts / placeholders.
+"""build_deck.py - assemble an editable PPTX from an agent-authored page outline
+inside the case template (masters / layouts / theme).
 
-    python build_deck.py --template template.pptx --plan content_plan.json --out out_dir
+Usage:
+    python build_deck.py --outline outline.json --out deck.pptx \
+        [--template template.pptx] [--max-slides N] [--report build_report.json] \
+        [--floor-title 20] [--floor-body 14] [--floor-caption 10] \
+        [--fix-contrast] [--footer "text"] [--no-footer]
 
-Writes <out>/deck.pptx, build_report.json, changelog.json. A slide that fails
-is recorded and skipped; the deck is still saved (status partial).
+Guarantees:
+  * every new slide is created through safe_add_slide(layout): real layout
+    inheritance, collision-free partnames;
+  * no font names and no RGB colors are written. The only explicit typography
+    is a font SIZE from the readability ladder, and every override is reported;
+  * images keep their aspect ratio (placeholder center-crop or native fit);
+  * the capacity ladder is trim -> shrink (never below the floor) -> needs_split;
+  * speaker notes carry the talking script, Q&A and the [evidence] block.
 """
+from __future__ import annotations
+
 import argparse
-import copy
-import re
+import json
+import os
 import sys
-import traceback
-import uuid
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import common as C  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-try:
-    from pptx import Presentation
-    from pptx.dml.color import RGBColor
-    from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
-    from pptx.opc.constants import RELATIONSHIP_TYPE as RT
-    from pptx.util import Emu, Pt
-except ImportError:  # pragma: no cover
-    print("DEPENDENCY_MISSING: python-pptx is not installed. "
-          "Run: python -m pip install python-pptx   (see SKILL.md step 0)")
-    sys.exit(3)
+from ppt_common import (  # noqa: E402
+    AdaptError, BODY_TYPES, DEFAULT_FLOORS, body_level_size, contrast_ratio,
+    effective_geometry, effective_size_pt, effective_text_color, emu_to_in,
+    estimate_text_height_pt, find_placeholder, force_utf8_stdout, master_text_styles,
+    normalize_text_for_match, open_pptx, para_dicts_from_bullets, ph_type_name,
+    picture_native_size, resolve_layout, safe_add_slide, sha256_file, sha256_text,
+    slide_background_hex, slide_text, theme_of, title_default_size, write_json,
+    add_slide_number_field, add_textbox, clear_slides,
+)
 
-FOOTER_TYPES = ("DATE", "FOOTER", "SLIDE_NUMBER")
+MIN_BULLETS_AFTER_TRIM = 4
+MAX_LEVEL = 4
 
 
-def ptype(ph):
-    """Placeholder type name ('TITLE', 'BODY', ...) or ''."""
-    t = ph.placeholder_format.type
-    return t.name if t is not None else ""
+# ---------------------------------------------------------------------------
+# capacity ladder
+# ---------------------------------------------------------------------------
+def _est(bullets, w, h, styles, sizes):
+    paras = para_dicts_from_bullets(bullets, styles, sizes)
+    est, avail, _ = estimate_text_height_pt(paras, w, h, styles)
+    return est, avail
 
 
-ROLE_LAYOUTS = {
-    "cover": ["cover"], "agenda": ["agenda", "two", "content"],
-    "section": ["section", "cover", "blank"], "figure": ["content", "figure", "blank"],
-    "two": ["two", "content", "blank"], "table": ["content", "blank"],
-    "ending": ["ending", "cover", "blank"], "content": ["content", "two", "blank"],
-}
-LAYOUT_KEYWORDS = {
-    "cover": ["title slide", "标题幻灯片", "封面"],
-    "agenda": ["agenda", "toc", "目录"],
-    "section": ["section", "header", "节标题", "章节"],
-    "figure": ["picture with caption", "picture", "caption", "image", "图片"],
-    "two": ["two content", "comparison", "compare", "两栏", "比较", "对照"],
-    "content": ["content", "body", "text", "内容", "文本", "正文", "title only", "仅标题"],
-    "blank": ["blank", "空白"],
-    "ending": ["thank", "closing", "questions", "致谢", "结束", "谢谢"],
-}
-ROLES = set(ROLE_LAYOUTS)
-FIT = {"contain", "fill"}
+def fit_bullets(bullets, width_emu, height_emu, master_styles, floors, log):
+    """Return (kept, size_overrides, needs_split, raised)."""
+    kept = [dict(b) for b in bullets]
+    overrides = {}
+    raised = {}
+    base = {}
+    for b in kept:
+        lvl = int(b.get("level", 0))
+        if lvl not in base:
+            base[lvl] = body_level_size(master_styles, lvl)
+    for lvl, sz in base.items():
+        if sz < floors["body"]:
+            raised[lvl] = floors["body"]
+            overrides[lvl] = floors["body"]
+    if raised:
+        log.append({"action": "raise_font_to_floor", "overrides_pt": dict(raised),
+                    "floor_pt": floors["body"]})
+    h, avail = _est(kept, width_emu, height_emu, master_styles, overrides)
+    if h <= avail * 1.02:
+        return kept, overrides, False, raised
+    while h > avail and any(int(b.get("level", 0)) >= 2 for b in kept):
+        deepest = max(int(b.get("level", 0)) for b in kept)
+        for i in range(len(kept) - 1, -1, -1):
+            if int(kept[i].get("level", 0)) == deepest:
+                log.append({"action": "trim_deep_bullet", "level": deepest,
+                            "text": kept[i].get("text", "")[:80]})
+                kept.pop(i)
+                break
+        h, avail = _est(kept, width_emu, height_emu, master_styles, overrides)
+    while h > avail and len(kept) > MIN_BULLETS_AFTER_TRIM:
+        log.append({"action": "trim_tail_bullet", "text": kept[-1].get("text", "")[:80]})
+        kept.pop()
+        h, avail = _est(kept, width_emu, height_emu, master_styles, overrides)
+    if h <= avail * 1.02:
+        return kept, overrides, False, raised
+    scale = min(1.0, (avail / h) * 0.96)
+    for lvl, sz in base.items():
+        new = max(floors["body"], round(sz * scale * 2) / 2.0)
+        if new < (overrides.get(lvl) or sz):
+            overrides[lvl] = new
+    if overrides:
+        log.append({"action": "shrink_font_sizes", "overrides_pt": dict(overrides),
+                    "floor_pt": floors["body"]})
+        h2, _ = _est(kept, width_emu, height_emu, master_styles, overrides)
+        if h2 <= avail * 1.05:
+            return kept, overrides, False, raised
+    log.append({"action": "needs_split", "reason": "content exceeds placeholder even at floor size"})
+    return kept, overrides, True, raised
 
 
-class BuildError(Exception):
-    pass
+EMU_PER_LINE_PLACEHOLDER_HEIGHT = 12700 * 60
 
 
-def validate_plan(plan):
-    errs = []
-    if not isinstance(plan, dict):
-        return ["content_plan.json must be a JSON object"]
-    slides = plan.get("slides")
-    if not isinstance(slides, list) or not slides:
-        return ["content_plan.json needs a non-empty 'slides' array"]
-    for i, s in enumerate(slides):
-        if not isinstance(s, dict):
-            errs.append("slides[%d] must be an object" % i)
-            continue
-        if not s.get("title"):
-            errs.append("slides[%d]: 'title' is required (one-sentence claim)" % i)
-        role = s.get("role", "content")
-        if role not in ROLES:
-            errs.append("slides[%d]: unknown role '%s' (use %s)" % (i, role, sorted(ROLES)))
-        fig = s.get("figure")
-        if fig is not None and not isinstance(fig, dict):
-            errs.append("slides[%d]: 'figure' must be an object {path, fig_id, caption, source}" % i)
-        for f in (s.get("figures") or []):
-            if not isinstance(f, dict) or not f.get("path"):
-                errs.append("slides[%d]: every item of 'figures' needs at least a 'path'" % i)
-    return errs
+def fit_title(title_text, width_emu, size_pt, floors):
+    paras = [{"level": 0, "text": title_text, "size_pt": size_pt}]
+    _, _, detail = estimate_text_height_pt(paras, width_emu, EMU_PER_LINE_PLACEHOLDER_HEIGHT, None)
+    lines = detail[0]["lines"] if detail else 1
+    if lines <= 2:
+        return None, lines
+    shrunk = max(floors["title"], round(size_pt * 0.85 * 2) / 2.0)
+    paras[0]["size_pt"] = shrunk
+    _, _, detail2 = estimate_text_height_pt(paras, width_emu, EMU_PER_LINE_PLACEHOLDER_HEIGHT, None)
+    lines2 = detail2[0]["lines"] if detail2 else 1
+    return (shrunk if lines2 <= 2 else None), lines2
 
 
-def clone_slide(prs, src):
-    """Deep-copy a template slide (shapes, rels, background) onto a new slide bound
-to the same layout, so master/layout inheritance stays real."""
-    dst = prs.slides.add_slide(src.slide_layout)
-    tree = dst.shapes._spTree
-    for shp in list(dst.shapes):
-        tree.remove(shp._element)
-    rid_map = {}
-    for rel in list(src.part.rels.values()):
-        if rel.reltype in (RT.NOTES_SLIDE, RT.SLIDE_LAYOUT):
-            continue
-        if rel.is_external:
-            new = dst.part.relate_to(rel.target_ref, rel.reltype, is_external=True)
-        else:
-            new = dst.part.relate_to(rel.target_part, rel.reltype)
-        if new != rel.rId:
-            rid_map[rel.rId] = new
-    for shp in src.shapes:
-        el = copy.deepcopy(shp._element)
-        if rid_map:
-            rns = "{" + C.NS["r"] + "}"
-            for node in el.iter():
-                for k, v in list(node.attrib.items()):
-                    if k.startswith(rns) and v in rid_map:
-                        node.set(k, rid_map[v])
-        tree.append(el)
-    bg = src._element.find(C.qn("p:cSld"))
-    bg = bg.find(C.qn("p:bg")) if bg is not None else None
-    if bg is not None:
-        dst._element.find(C.qn("p:cSld")).insert(0, copy.deepcopy(bg))
-    return dst
+def write_paragraphs(tf, bullets, size_overrides=None):
+    tf.clear()
+    overridden = []
+    first = True
+    for b in bullets:
+        p = tf.paragraphs[0] if first else tf.add_paragraph()
+        first = False
+        lvl = min(int(b.get("level", 0)), MAX_LEVEL)
+        p.level = lvl
+        run = p.add_run()
+        run.text = str(b.get("text", ""))
+        if b.get("bold"):
+            run.font.bold = True
+        if size_overrides and lvl in size_overrides:
+            run.font.size = __import__("pptx.util", fromlist=["Pt"]).Pt(size_overrides[lvl])
+            overridden.append(run)
+    return overridden
 
 
-def delete_slide(prs, index):
-    lst = prs.slides._sldIdLst
-    sldId = lst[index]
-    prs.part.drop_rel(sldId.rId)
-    lst.remove(sldId)
+def normalize_bullets(raw):
+    out = []
+    for b in raw or []:
+        if isinstance(b, str):
+            if not b.strip():
+                continue
+            level = 1 if b.startswith((" ", "\t")) else 0
+            out.append({"level": level, "text": b.lstrip(" -\t"), "bold": False})
+        elif isinstance(b, dict) and str(b.get("text", "")).strip():
+            out.append({"level": int(b.get("level", 0)), "text": str(b["text"]),
+                        "bold": bool(b.get("bold", False))})
+    return out
 
 
-def proto_run_style(shape):
-    """(rPr copy, size) of the first styled run in a shape."""
-    for p in shape.text_frame.paragraphs:
-        for r in p.runs:
-            rPr = r._r.find(C.qn("a:rPr"))
-            size = r.font.size.pt if r.font.size is not None else None
-            return (copy.deepcopy(rPr) if rPr is not None else None), size
-    return None, None
+# ---------------------------------------------------------------------------
+# images
+# ---------------------------------------------------------------------------
+def _native_size(path):
+    from PIL import Image
+    with Image.open(path) as im:
+        return im.size
 
 
-def set_text_keep_style(shape, lines):
-    """Replace text paragraph by paragraph, reusing the template's own run/paragraph
-    formatting (so cloned slides keep the template typography)."""
-    tf = shape.text_frame
-    body = tf._txBody
-    ps = body.findall(C.qn("a:p"))
-    if not ps:
-        tf.text = "\n".join(lines)
+def _rects_overlap(a, b, tol=9144):
+    return not (a[0] + a[2] <= b[0] + tol or b[0] + b[2] <= a[0] + tol or
+                a[1] + a[3] <= b[1] + tol or b[1] + b[3] <= a[1] + tol)
+
+
+def add_caption(slide, caption, prs, pic, floors, actions):
+    if pic is not None:
+        left, top, width = pic.left, pic.top + pic.height + 9144 * 6, pic.width
+    else:
+        left, top, width = 457200, prs.slide_height - 685800, prs.slide_width - 914400
+    height = 365760
+    ph_rects = [(p.left, p.top, p.width, p.height) for p in slide.placeholders
+                if p.left is not None and p.top is not None and p is not pic]
+    if any(_rects_overlap((left, top, width, height), r) for r in ph_rects):
+        top = prs.slide_height - 502920
+    tb = slide.shapes.add_textbox(left, top, width, height)
+    tb.name = "PPTX_CAPTION"
+    tf = tb.text_frame
+    tf.word_wrap = True
+    run = tf.paragraphs[0].add_run()
+    run.text = caption
+    from pptx.util import Pt
+    run.font.size = Pt(max(floors["caption"], 10.0))
+    actions.append({"caption": caption, "placed": "below picture"})
+
+
+def _append_caption(body, caption, floors):
+    from pptx.util import Pt
+    p = body.text_frame.add_paragraph()
+    run = p.add_run()
+    run.text = caption
+    run.font.size = Pt(max(floors["caption"], 10.0))
+    body.name = "PPTX_BODY_WITH_CAPTION"
+
+
+def place_figures(slide, figures, prs, layout, master, floors, actions, warnings,
+                  caption_body=None, suppress_captions=False):
+    if not figures:
         return
-    rPr, size = proto_run_style(shape)
-    for p in ps:
-        body.remove(p)
-    for i, line in enumerate(lines):
-        # same paragraph count -> keep each paragraph's own style (heading + bullets);
-        # otherwise reuse the last (bullet) paragraph style for every line
-        src_i = i if len(lines) == len(ps) else len(ps) - 1
-        new = copy.deepcopy(ps[src_i])
-        for tag in ("a:r", "a:br", "a:fld"):
-            for el in new.findall(C.qn(tag)):
-                new.remove(el)
-        end = new.find(C.qn("a:endParaRPr"))
-        run = new.makeelement(C.qn("a:r"), {})
-        rPr_el = copy.deepcopy(rPr) if rPr is not None else new.makeelement(C.qn("a:rPr"), {})
-        run.append(rPr_el)
-        t = run.makeelement(C.qn("a:t"), {})
-        t.text = line
-        run.append(t)
-        if end is not None:
-            end.addprevious(run)
+    avail = [f for f in figures if f.get("status", "available") == "available"]
+    missing = [f for f in figures if f.get("status", "available") != "available"]
+    picture_phs = [p for p in slide.placeholders if ph_type_name(p) == "PICTURE"]
+    slide_w, slide_h = prs.slide_width, prs.slide_height
+    free_imgs = avail[len(picture_phs):]
+    free_region = None
+    if free_imgs:
+        body = find_placeholder(slide, BODY_TYPES)
+        if body is not None and body.left is not None:
+            x0 = body.left + body.width + 228600
+            y0 = body.top
+            w_max = slide_w - x0 - 320040
+            h_max = body.height
         else:
-            new.append(run)
-        body.append(new)
-
-
-def set_fonts(run, latin, ea):
-    if latin:
-        run.font.name = latin
-    if ea:
-        rPr = run._r.get_or_add_rPr()
-        for el in rPr.findall(C.qn("a:ea")):
-            rPr.remove(el)
-        e = rPr.makeelement(C.qn("a:ea"), {"typeface": ea})
-        lat = rPr.find(C.qn("a:latin"))
-        if lat is not None:
-            lat.addnext(e)
-        else:
-            rPr.append(e)
-
-
-def text_of(shape):
-    try:
-        return shape.text_frame.text if shape.has_text_frame else ""
-    except Exception:
-        return ""
-
-
-class Builder(object):
-    def __init__(self, args):
-        self.args = args
-        self.out = Path(args.out)
-        self.out.mkdir(parents=True, exist_ok=True)
-        self.log = C.ChangeLog(self.out / "changelog.json")
-        self.plan = C.load_json(args.plan)
-        errs = validate_plan(self.plan)
-        if errs:
-            print("PLAN_INVALID:")
-            for e in errs:
-                print("  - " + e)
-            self.log.save()
-            sys.exit(2)
-        self.prs = Presentation(args.template)
-        self.orig = list(self.prs.slides)
-        self.layouts = []
-        for m in self.prs.slide_masters:
-            for l in m.slide_layouts:
-                self.layouts.append(l)
-        self.report = {"template": str(args.template), "slides": [], "errors": []}
-        self.title_sizes, self.body_sizes = [], []
-        self.prepare_theme()
-
-    # ------------------------------------------------------------ theme / fonts
-    def prepare_theme(self):
-        prs, log = self.prs, self.log
-        master = prs.slide_masters[0]
-        self.bg = "FFFFFF"
-        self.theme_latin, self.theme_ea = None, None
+            x0, y0 = 457200, int(slide_h * 0.42)
+            w_max = slide_w - 914400
+            h_max = slide_h - y0 - 640080
+        if w_max < 1828800:
+            x0, w_max = 457200, slide_w - 914400
+            y0 = int(slide_h * 0.62)
+            h_max = slide_h - y0 - 640080
+        free_region = (x0, y0, w_max, h_max)
+    for i, fg in enumerate(avail):
+        path = fg.get("path", "")
+        pic = None
+        if not path or not os.path.isfile(path):
+            warnings.append("IMAGE_FILE_MISSING:%s - marker box drawn" % path)
+            _marker(slide, "[图缺失] %s（声明 available 但文件不存在：%s）" % (
+                fg.get("caption", ""), fg.get("locator", "材料中未提供")), prs, floors)
+            actions.append({"figure": path, "caption": fg.get("caption"),
+                            "status": "declared available but file missing"})
+            continue
         try:
-            from lxml import etree
-            root = etree.fromstring(master.part.part_related_by(RT.THEME).blob)
-            cs = root.find(".//" + C.qn("a:clrScheme"))
-            self.clr = {}
-            for child in cs:
-                tag = etree.QName(child).localname
-                v = child.find(C.qn("a:srgbClr"))
-                if v is None:
-                    v = child.find(C.qn("a:sysClr"))
-                    val = v.get("lastClr") if v is not None else None
-                else:
-                    val = v.get("val")
-                if val:
-                    self.clr[tag] = val
-            bg = self.clr.get("lt1") or self.clr.get("bg1")
-            if bg:
-                self.bg = bg
-            fs = root.find(".//" + C.qn("a:fontScheme"))
-            mn, mj = fs.find(C.qn("a:minorFont")), fs.find(C.qn("a:majorFont"))
-            latin = (mn.find(C.qn("a:latin")).get("typeface") or "").strip()
-            ea = (mn.find(C.qn("a:ea")).get("typeface") or "").strip()
-            if not ea:  # theme without an East-Asian face: take the Hans script entry
-                for f in mn.findall(C.qn("a:font")):
-                    if f.get("script") in ("Hans", "Hant"):
-                        ea = (f.get("typeface") or "").strip()
-                        break
-            self.theme_latin, self.theme_ea = latin, ea
-            self.theme_root, self.theme_part = root, master.part.part_related_by(RT.THEME)
-        except Exception as e:  # keep going with neutral defaults
-            self.clr, self.theme_root = {}, None
-            log.add("theme", None, "theme_unreadable", str(e), "warning")
-        self.accent = self.clr.get("accent1", "1F4E79")
-        self.text = self.clr.get("dk1", "000000")
-        self.muted = C.darken_until(self.clr.get("dk2", "595959"), self.bg, 4.5)
-        # type ladder caps (upper bounds; the template may inherit smaller sizes)
-        wide = prs.slide_width >= int(12 * C.IN)
-        self.cap_title, self.cap_body = (36, 24) if wide else (28, 18)
-        self.substitutions = {}
-        self.installed = C.installed_font_families()
-        self.discovery = bool(self.installed)
-
-    def resolve_font(self, name):
-        """Installed typeface for `name` (follows --font-policy)."""
-        if not name or self.args.font_policy == "keep" or not self.discovery:
-            return name
-        if C.font_installed(name):
-            return name
-        key = C.norm_font(name)
-        if key not in self.substitutions:
-            fb = C.pick_fallback(name, self.installed)
-            self.substitutions[key] = fb
-            if fb:
-                self.log.add("fonts", None, "font_fallback",
-                             "typeface '%s' is not installed -> '%s'" % (name, fb), "warning")
-        return self.substitutions.get(key) or name
-
-    def new_text_font(self):
-        return self.resolve_font(self.theme_latin), self.resolve_font(self.theme_ea) or \
-            C.pick_fallback("Noto Sans CJK SC", self.installed)
-
-    def patch_theme(self):
-        """Substitute missing theme fonts at theme level (keeps +mn-lt/+mn-ea inheritance)."""
-        if self.theme_root is None or self.args.font_policy == "keep" or not self.discovery:
-            return
-        changed = False
-        from lxml import etree
-        for tag, kind in (("a:minorFont", "minor"), ("a:majorFont", "major")):
-            node = self.theme_root.find(".//" + C.qn(tag))
-            if node is None:
-                continue
-            for sub, attr in (("a:latin", "latin"), ("a:ea", "ea")):
-                el = node.find(C.qn(sub))
-                cur = (el.get("typeface") or "").strip() if el is not None else ""
-                if cur and not C.font_installed(cur):
-                    fb = C.pick_fallback(cur, self.installed)
-                    if fb:
-                        el.set("typeface", fb)
-                        changed = True
-                        self.log.add("fonts", None, "theme_font_fallback",
-                                     "%s %s: '%s' -> '%s'" % (kind, attr, cur, fb), "warning")
-            for f in node.findall(C.qn("a:font")):
-                if f.get("script") in ("Hans", "Hant") and f.get("typeface"):
-                    cur = f.get("typeface")
-                    if not C.font_installed(cur):
-                        fb = C.pick_fallback(cur, self.installed)
-                        if fb:
-                            f.set("typeface", fb)
-                            changed = True
-        if changed:
-            self.theme_part._blob = etree.tostring(
-                self.theme_root, xml_declaration=True, encoding="UTF-8", standalone=True)
-
-    def fix_run_fonts(self, slide, idx):
-        """Replace explicitly set typefaces that are missing on this machine."""
-        if self.args.font_policy == "keep" or not self.discovery:
-            return
-        n = 0
-        for shape in slide.shapes:
-            if not shape.has_text_frame:
-                continue
-            for p in shape.text_frame.paragraphs:
-                for r in p.runs:
-                    name = r.font.name
-                    if name and not C.font_installed(name):
-                        fb = self.resolve_font(name)
-                        if fb != name:
-                            r.font.name = fb
-                            n += 1
-                    rPr = r._r.find(C.qn("a:rPr"))
-                    ea = rPr.find(C.qn("a:ea")) if rPr is not None else None
-                    if ea is not None and ea.get("typeface") and not C.font_installed(ea.get("typeface")):
-                        fb = self.resolve_font(ea.get("typeface"))
-                        if fb != ea.get("typeface"):
-                            ea.set("typeface", fb)
-                            n += 1
-        if n:
-            self.log.add("fonts", idx, "run_font_fallback", "%d runs restyled" % n, "warning")
-
-    # ------------------------------------------------------------ geometry
-    def layout_placeholder(self, layout, types):
-        for ph in layout.placeholders:
-            if ptype(ph) in types:
-                return ph
-        return None
-
-    def inherited_size(self, slide, shape, style):
-        """Start size for a placeholder: layout/master placeholder -> master txStyles."""
-        idx = shape.placeholder_format.idx
-        chain = []
-        try:
-            chain.append((slide.slide_layout.placeholders[idx], "layout"))
-        except (KeyError, ValueError):
-            pass
-        for holder in (slide.slide_layout.slide_master, ):
+            nw, nh = _native_size(path)
+        except Exception as exc:  # noqa: BLE001
+            warnings.append("IMAGE_UNREADABLE:%s:%s" % (path, type(exc).__name__))
+            actions.append({"figure": path, "status": "unreadable"})
+            continue
+        if i < len(picture_phs):
+            ph = picture_phs[i]
+            idx = ph.placeholder_format.idx
             try:
-                chain.append((holder.placeholders[idx], "master"))
-            except (KeyError, ValueError):
-                pass
-        for ph, _ in chain:
-            if ph.has_text_frame:
-                for p in ph.text_frame.paragraphs:
-                    for r in p.runs:
-                        if r.font.size is not None:
-                            return r.font.size.pt
-                    end = p._p.find(C.qn("a:endParaRPr"))
-                    if end is not None and end.get("sz"):
-                        return int(end.get("sz")) / 100.0
-            el = ph._element.find(".//" + C.qn("a:lstStyle") + "/" + C.qn("a:lvl1pPr") + "/" + C.qn("a:defRPr"))
-            if el is not None and el.get("sz"):
-                return int(el.get("sz")) / 100.0
-        el = slide.slide_layout.slide_master._element.find(
-            "%s/%s/%s/%s" % (C.qn("p:txStyles"), C.qn("p:" + style), C.qn("a:lvl1pPr"), C.qn("a:defRPr")))
-        if el is not None and el.get("sz"):
-            return int(el.get("sz")) / 100.0
-        return None
-
-    def geometry(self, layout):
-        """Title band + content area (EMU) for slides without body placeholders."""
-        sw, sh = self.prs.slide_width, self.prs.slide_height
-        bodies = [ph for ph in layout.placeholders if ptype(ph) in ("BODY", "OBJECT")]
-        titles = [ph for ph in layout.placeholders if ptype(ph) in ("TITLE", "CENTER_TITLE")]
-        if titles:
-            t = titles[0]
-            title = (t.left, t.top, t.width, t.height)
-        else:
-            title = (int(sw * 0.05), int(sh * 0.04), int(sw * 0.9), int(sh * 0.12))
-        if bodies:
-            b = bodies[0]
-            body = (b.left, b.top, b.width, b.height)
-        else:
-            left, width = int(sw * 0.05), int(sw * 0.9)
-            top = title[1] + title[3] + int(0.12 * C.IN)
-            body = (left, top, width, sh - int(0.75 * C.IN) - top)
-        return title, body
-
-    def choose_layout(self, spec, idx):
-        want = spec.get("layout")
-        if want is not None:
-            if isinstance(want, int) or str(want).isdigit():
-                i = int(want)
-                if 0 <= i < len(self.layouts):
-                    return i, "plan"
-            key = str(want).lower()
-            for i, l in enumerate(self.layouts):
-                if key == l.name.lower() or key in l.name.lower():
-                    return i, "plan"
-            self.log.add("layout", idx, "layout_not_found",
-                         "plan asked for '%s'; falling back to role match" % want, "warning")
-        for key in ROLE_LAYOUTS.get(spec.get("role", "content"), ["content"]):
-            for kw in LAYOUT_KEYWORDS[key]:
-                for i, l in enumerate(self.layouts):
-                    name = l.name.lower()
-                    if key != "cover" and ("title slide" in name or "标题幻灯片" in name):
-                        continue
-                    if kw in name:
-                        return i, "role"
-        for i, l in enumerate(self.layouts):
-            if self.layout_placeholder(l, ("TITLE", "CENTER_TITLE")) and \
-                    self.layout_placeholder(l, ("BODY", "OBJECT")):
-                return i, "fallback"
-        return min(1, len(self.layouts) - 1), "fallback"
-
-    def clone_source(self, spec):
-        want = spec.get("clone_from")
-        if want is None:
-            return None
-        if isinstance(want, int) or str(want).isdigit():
-            i = int(want)
-            if 0 <= i < len(self.orig):
-                return self.orig[i]
-            self.log.add("layout", None, "clone_not_found", "clone_from=%s out of range" % want, "warning")
-            return None
-        key = str(want).replace("layout:", "").lower()
-        for s in self.orig:
-            if key == s.slide_layout.name.lower() or key in s.slide_layout.name.lower():
-                return s
-        return None
-
-    # ------------------------------------------------------------ slide build
-    def add_textbox(self, slide, box, lines, size, color=None, bold_first=False,
-                    align=None, bullets=False, role="text", idx=None, italic=False,
-                    shrink_after_first=0, bullets_from=0):
-        l, t, w, h = [Emu(int(v)) for v in box]
-        tb = slide.shapes.add_textbox(l, t, w, h)
-        tb.name = "adapt:%s" % role
-        tf = tb.text_frame
-        tf.word_wrap = True
-        tf.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
-        tf.margin_left = tf.margin_right = Emu(int(0.05 * C.IN))
-        tf.margin_top = tf.margin_bottom = Emu(int(0.03 * C.IN))
-        latin, ea = self.new_text_font()
-        lines = [str(x) for x in lines]
-        for i, line in enumerate(lines):
-            p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
-            if bullets and i >= bullets_from:
-                C.enable_bullet(p, color_hex=color)
-            if align is not None:
-                p.alignment = align
-            r = p.add_run()
-            r.text = line
-            r.font.size = Pt(size if i == 0 or not shrink_after_first else max(size - shrink_after_first, 8))
-            r.font.bold = bool(bold_first and i == 0)
-            r.font.italic = italic
-            r.font.color.rgb = RGBColor.from_string(color or self.text)
-            set_fonts(r, latin, ea)
-        fit = C.fit_shape(tb, C.ladder(size, max(9, int(size * 0.6))), self.log, "build", idx, role)
-        return tb, fit
-
-    def drop_placeholder(self, shape, rep):
-        self.drop_shape(shape)
-        rep["flags"].append("empty placeholder removed (%s)" % shape.name)
-
-    def drop_shape(self, shape):
-        shape._element.getparent().remove(shape._element)
-
-    def build(self, idx, spec):
-        rep = {"index": idx, "id": spec.get("id", "slide-%d" % (idx + 1)),
-               "role": spec.get("role", "content"), "title": spec.get("title"), "flags": [],
-               "fonts": {}, "images": [], "layout": None, "source": None}
-        self.report["slides"].append(rep)
-        src = self.clone_source(spec)
-        if src is not None:
-            slide = clone_slide(self.prs, src)
-            rep["source"] = "clone of template slide %d" % self.orig.index(src)
-            rep["layout"] = slide.slide_layout.name
-        else:
-            li, how = self.choose_layout(spec, idx)
-            layout = self.layouts[li]
-            slide = self.prs.slides.add_slide(layout)
-            rep["layout"] = layout.name
-            rep["source"] = "layout (%s)" % how
-            for ph in list(slide.placeholders):
-                if ptype(ph) in FOOTER_TYPES:
-                    self.drop_shape(ph)
-        used = set()
-        title_ph = None
-        if src is None:
-            for ph in slide.placeholders:
-                if ptype(ph) in ("TITLE", "CENTER_TITLE"):
-                    title_ph = ph
-        else:
-            # cloned slide: a title placeholder, else the largest top text shape
-            for ph in slide.placeholders:
-                if ptype(ph) in ("TITLE", "CENTER_TITLE"):
-                    title_ph = ph
-            if title_ph is None:
-                cands = [s for s in slide.shapes if s.has_text_frame and text_of(s).strip()]
-                if cands:
-                    title_ph = min(cands, key=lambda s: (s.top or 0, -(s.width or 0)))
-        self.fill_title(slide, spec, title_ph, rep, idx)
-        if title_ph is not None:
-            used.add(id(title_ph._element))
-        sub_bottom = self.fill_subtitle(slide, spec, rep, idx, used)
-        self.fill_body(slide, spec, rep, idx, used, sub_bottom)
-        # explicit text replacements by shape name (template-specific shapes)
-        for name, text in (spec.get("replace") or {}).items():
-            hit = False
-            for s in slide.shapes:
-                if s.name == name and s.has_text_frame:
-                    set_text_keep_style(s, str(text).split("\n"))
-                    used.add(id(s._element))
-                    hit = True
-            if not hit:
-                rep["flags"].append("replace target not found: %s" % name)
-        # extra placeholders by idx ("1": "text")
-        for key, text in (spec.get("extra") or {}).items():
-            for s in slide.placeholders:
-                if str(s.placeholder_format.idx) == str(key) and id(s._element) not in used:
-                    s.text_frame.text = str(text)
-                    used.add(id(s._element))
-        # remove empty leftover placeholders (never ship "click to add text" boxes)
-        for s in list(slide.placeholders):
-            if id(s._element) in used:
+                pic = ph.insert_picture(path)
+                actions.append({"path": path, "native_px": [nw, nh],
+                                "placed_in": "picture placeholder idx=%s" % idx,
+                                "aspect_strategy": "center-crop to placeholder"})
+            except Exception as exc:  # noqa: BLE001
+                warnings.append("PICTURE_INSERT_FAILED:%s:%s" % (path, type(exc).__name__))
                 continue
-            if not text_of(s).strip() and s.shape_type != 13:
-                self.drop_shape(s)
-                rep["flags"].append("empty placeholder removed (%s)" % s.name)
-        notes = spec.get("notes") or ""
-        if spec.get("overflow_notes"):
-            notes += ("\n\n" if notes else "") + spec["overflow_notes"]
-        if notes:
-            slide.notes_slide.notes_text_frame.text = notes
-        rep["notes_words"] = len(notes.split())
-        rep["has_evidence"] = bool(spec.get("evidence"))
-        if not rep["has_evidence"] and rep["role"] not in ("cover", "ending"):
-            rep["flags"].append("no evidence locator")
-        self.fix_run_fonts(slide, idx)
-        return slide
+        elif free_region is not None:
+            k = len(free_imgs)
+            j = i - len(picture_phs)
+            x0, y0, w_max, h_max = free_region
+            slot_w = (w_max - 182880 * (k - 1)) / k
+            slot_x = x0 + j * (slot_w + 182880)
+            scale = min(slot_w / nw, h_max / nh)
+            w, h = int(nw * scale), int(nh * scale)
+            pic = slide.shapes.add_picture(path, int(slot_x), int(y0), width=w, height=h)
+            actions.append({"path": path, "native_px": [nw, nh],
+                            "placed_in": "free area slot %d/%d" % (j + 1, k),
+                            "aspect_strategy": "native-aspect fit"})
+        if fg.get("caption") and not suppress_captions:
+            if caption_body is not None:
+                _append_caption(caption_body, fg["caption"], floors)
+                actions.append({"caption": fg["caption"], "placed": "body placeholder"})
+            else:
+                add_caption(slide, fg["caption"], prs, pic, floors, actions)
+    for fg in missing:
+        _marker(slide, "[图缺失] %s（源：%s）" % (
+            fg.get("caption", ""), fg.get("locator", "材料中未提供")), prs, floors)
+        actions.append({"figure": fg.get("path"), "caption": fg.get("caption"),
+                        "status": "missing in materials - marked, not fabricated"})
 
-    def fill_title(self, slide, spec, title_ph, rep, idx):
-        title = str(spec["title"])
-        sub = spec.get("subtitle")
+
+def _marker(slide, text, prs, floors):
+    from pptx.util import Pt
+    tb = slide.shapes.add_textbox(457200, int(prs.slide_height * 0.62),
+                                  prs.slide_width - 914400, 548640)
+    tb.name = "PPTX_MARKER"
+    tf = tb.text_frame
+    tf.word_wrap = True
+    run = tf.paragraphs[0].add_run()
+    run.text = text
+    run.font.size = Pt(max(floors["caption"], 10.0))
+
+
+# ---------------------------------------------------------------------------
+# notes + evidence footer
+# ---------------------------------------------------------------------------
+def notes_text(page):
+    parts = []
+    if page.get("notes"):
+        parts.append(page["notes"])
+    qa = page.get("qa") or []
+    if qa:
+        parts.append("[问答预案]")
+        for item in qa[:6]:
+            parts.append("Q: %s\nA: %s" % (item.get("q", "?"), item.get("a", "")))
+    ev = page.get("evidence")
+    items = ev if isinstance(ev, list) else ([ev] if ev else [])
+    if items:
+        parts.append("[evidence]")
+        for e in items:
+            parts.append("location=%s | strength=%s" % (
+                e.get("locator") or " ".join(x for x in (e.get("source", ""), e.get("location", "")) if x),
+                e.get("strength", "")))
+            if e.get("quote"):
+                parts.append("quote=%s" % e["quote"])
+    return "\n\n".join(parts)
+
+
+def evidence_lines(page):
+    ev = page.get("evidence")
+    items = ev if isinstance(ev, list) else ([ev] if ev else [])
+    locs = []
+    for e in items:
+        loc = e.get("locator") or " ".join(x for x in (e.get("source", ""), e.get("location", "")) if x)
+        if loc:
+            locs.append(loc)
+    lines = []
+    if locs:
+        lines.append(("源: " + " | ".join(locs[:3]))[:160])
+    if any(e.get("strength") == "gap" for e in items):
+        lines.append("⚠ 本页存在证据缺口，见 result.json 不确定性说明")
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# page assembly
+# ---------------------------------------------------------------------------
+def normalize_role(page):
+    role = page.get("role") or page.get("type") or "content"
+    return {"two_column": "two_content", "comparison": "two_content",
+            "backup": "content", "agenda": "content"}.get(role, role)
+
+
+def _fill_body(prs, slide, page, bullets, master_styles, floors, rep, report, body,
+               reserve_pt=0.0):
+    from pptx.util import Pt
+    _, _, w, h = effective_geometry(body, slide.slide_layout, slide.slide_layout.slide_master)
+    if w is None:
+        w = int(prs.slide_width * 0.9)
+    if h is None:
+        h = int(prs.slide_height * 0.6)
+    h = max(int(h - reserve_pt * 12700), int(0.3 * 914400))
+    kept, overrides, needs_split, raised = fit_bullets(
+        bullets, w, h, master_styles, floors, rep["trims"])
+    write_paragraphs(body.text_frame, kept, overrides or None)
+    est_h, avail_h, _ = estimate_text_height_pt(
+        para_dicts_from_bullets(kept, master_styles, overrides or None), w, h, master_styles)
+    rep["fit"].update({"est_h_pt": est_h, "avail_h_pt": avail_h,
+                       "ratio": round(est_h / max(avail_h, 0.1), 2),
+                       "size_overrides_pt": overrides or {},
+                       "size_raised_pt": raised or {},
+                       "needs_split": needs_split,
+                       "trimmed_count": len(bullets) - len(kept)})
+    if needs_split:
+        rep["warnings"].append("NEEDS_SPLIT: content does not fit even at floor size - split this slide")
+
+
+def build_page(prs, page, master_styles, floors, report, opts):
+    from pptx.util import Inches, Pt
+    role = normalize_role(page)
+    layout, selection = resolve_layout(prs, {"layout": page.get("layout"), "role": role},
+                                       report["warnings"])
+    slide = safe_add_slide(prs, layout)
+    rep = {"page": page.get("page_no"), "role": role, "layout": layout.name,
+           "layout_index": list(prs.slide_masters[0].slide_layouts).index(layout)
+           if layout in list(prs.slide_masters[0].slide_layouts) else None,
+           "explicit_layout": page.get("layout"), "layout_source": selection,
+           "warnings": [], "fit": {}, "trims": [], "figures": [],
+           "title": page.get("title", "")}
+    report["layout_usage"].append({"page": page.get("page_no"), "role": role,
+                                   "layout": layout.name, "selection": selection})
+
+    # title
+    title_text = page.get("title", "")
+    if page.get("type") == "backup":
+        title_text = "备用 | " + title_text
+    title_ph = slide.shapes.title
+    if title_text:
         if title_ph is None:
-            layout = slide.slide_layout
-            tbox, _ = self.geometry(layout)
-            tb, fit = self.add_textbox(slide, tbox, [title], 28, color=self.text, role="title", idx=idx)
-            self.title_bottom = tbox[1] + tbox[3]
-            rep["flags"].append("layout has no title placeholder -> textbox fallback")
-            rep["fonts"]["title"] = fit["size"]
-            if not fit["fits"]:
-                rep["flags"].append("title overflow")
-            self.title_sizes.append(fit["size"])
-            return
-        if title_ph.is_placeholder:
-            start = self.inherited_size(slide, title_ph, "titleStyle")
+            add_textbox(slide, Inches(0.5), Inches(0.25), prs.slide_width - Inches(1.0),
+                        Inches(0.9), title_text)
+            report["adaptations"].append({"page": page.get("page_no"),
+                                          "what": "title text box added",
+                                          "why": "layout has no title placeholder"})
+            rep["warnings"].append("NO_TITLE_PLACEHOLDER: title in a textbox")
         else:
-            _, start = proto_run_style(title_ph)
-        start = min(start or self.cap_title, self.cap_title)
-        # long title: split into claim + subtitle once, instead of shrinking to unreadable
-        test = C.count_lines(title, C.in_(title_ph.width) * 72 / start)
-        if test > 2 and not sub:
-            parts = re.split(r"\s*[—–]\s*|[：:]\s*", title, maxsplit=1)
-            if len(parts) == 2 and min(len(parts[0]), len(parts[1])) >= 6:
-                title, sub = parts[0].strip(), parts[1].strip()
-                spec["subtitle"] = sub
-                rep["flags"].append("title split into title + subtitle")
-                self.log.add("build", idx, "title_split", "%s | %s" % (title, sub))
-        tf = title_ph.text_frame
-        tf.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
-        for el in tf._txBody.iter(C.qn("a:normAutofit")):
-            for k in ("fontScale", "lnSpcReduction"):
-                if k in el.attrib:
-                    del el.attrib[k]
-        set_text_keep_style(title_ph, [title])
-        lad = C.ladder(start, max(16, int(start * 0.55)))
-        fit = C.fit_shape(title_ph, lad, self.log, "build", idx, "title")
-        rep["fonts"]["title"] = fit["size"]
-        if not fit["fits"]:
-            rep["flags"].append("title overflow at %dpt" % fit["size"])
-        self.title_sizes.append(fit["size"])
-        self.title_shape = title_ph
-        self.title_bottom = (title_ph.top or 0) + (title_ph.height or 0)
+            _, _, w, _ = effective_geometry(title_ph, layout, layout.slide_master)
+            base = title_default_size(master_styles)
+            if base < floors["title"]:
+                rep["fit"]["title_size_raised_pt"] = floors["title"]
+                base = floors["title"]
+            override, lines = fit_title(title_text, w or (prs.slide_width - Inches(1.0)), base, floors)
+            title_ph.text_frame.text = title_text
+            if override:
+                for p in title_ph.text_frame.paragraphs:
+                    for r in p.runs:
+                        r.font.size = Pt(override)
+                rep["fit"]["title_size_override_pt"] = override
+            if lines > 2:
+                rep["warnings"].append("TITLE_TOO_LONG: estimated %d lines - shorten it" % lines)
+            rep["fit"]["title_lines_est"] = lines
 
-    def fill_subtitle(self, slide, spec, rep, idx, used):
-        lines = []
-        if spec.get("subtitle"):
-            lines.append(str(spec["subtitle"]))
-        meta = [str(spec.get(k)) for k in ("presenter", "affiliation", "date") if spec.get(k)]
-        if meta and spec.get("role") == "cover":
-            lines.append("   ".join(meta))
-        if not lines:
-            return None
-        sub_ph = None
-        for s in slide.placeholders:
-            if ptype(s) == "SUBTITLE" and id(s._element) not in used:
-                sub_ph = s
-                break
-        if sub_ph is not None:
-            start = min(self.inherited_size(slide, sub_ph, "bodyStyle") or 20, self.cap_body)
-            tf = sub_ph.text_frame
-            tf.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
-            set_text_keep_style(sub_ph, lines)
-            fit = C.fit_shape(sub_ph, C.ladder(start, 12), self.log, "build", idx, "subtitle")
-            used.add(id(sub_ph._element))
-            rep["fonts"]["subtitle"] = fit["size"]
-            return sub_ph.top + sub_ph.height
+    # subtitle
+    if page.get("subtitle"):
+        sub = find_placeholder(slide, ("SUBTITLE",) + BODY_TYPES)
+        if sub is not None:
+            sub.text_frame.text = page["subtitle"]
         else:
-            sw, sh = self.prs.slide_width, self.prs.slide_height
-            box = (int(sw * 0.05), sh - int(1.25 * C.IN), int(sw * 0.9), int(0.7 * C.IN))
-            if spec.get("role") != "cover":
-                t = getattr(self, "title_bottom", int(sh * 0.15)) + int(0.05 * C.IN)
-                box = (int(sw * 0.05), t, int(sw * 0.9), int(0.5 * C.IN))
-            self.add_textbox(slide, box, lines, 16, color=self.muted, role="subtitle", idx=idx)
-            rep["flags"].append("subtitle placed by textbox")
-            rep["fonts"]["subtitle"] = 16
-            return box[1] + box[3]
+            rep["warnings"].append("NO_SUBTITLE_PLACEHOLDER: subtitle skipped")
 
-    def content_box(self, slide, used):
-        for s in slide.placeholders:
-            if ptype(s) in ("BODY", "OBJECT") and id(s._element) not in used:
-                return s, (s.left, s.top, s.width, s.height)
-        _, box = self.geometry(slide.slide_layout)
-        return None, box
-
-    def fill_body(self, slide, spec, rep, idx, used, sub_bottom=None):
-        bullets = [str(b) for b in (spec.get("bullets") or [])]
-        body_para = spec.get("body_para")
-        cols = spec.get("columns")
-        fig = spec.get("figure")
-        figs = [f for f in (spec.get("figures") or []) if isinstance(f, dict) and f.get("path")]
-        table = spec.get("table")
-        take = spec.get("takeaway")
-        if not (bullets or body_para or cols or fig or table or figs):
-            return
-        body_ph, box = self.content_box(slide, used)
-        l, t, w, h = box
-        if sub_bottom and sub_bottom + int(0.06 * C.IN) > t:  # a text-box subtitle sits between title and body
-            shift = sub_bottom + int(0.06 * C.IN) - t
-            t, h = t + shift, max(h - shift, int(0.8 * C.IN))
-            box = (l, t, w, h)
-        if body_ph is not None:
-            used.add(id(body_ph._element))
-        if take:
-            take_h = int(0.55 * C.IN)
-            h = h - take_h - int(0.08 * C.IN)
-        if bullets and len(bullets) > self.args.max_bullets:
-            extra = bullets[self.args.max_bullets:]
-            spec["overflow_notes"] = "\n".join([spec.get("overflow_notes", "")] + extra).strip()
-            self.log.add("build", idx, "bullets_moved_to_notes",
-                         "%d bullets exceed the %d-bullet budget -> moved to speaker notes"
-                         % (len(extra), self.args.max_bullets), "warning")
-            rep["flags"].append("%d bullets moved to notes" % len(extra))
-            bullets = bullets[:self.args.max_bullets]
-        if table is not None:
-            self.add_table(slide, table, (l, t, w, h), rep, idx)
-        elif cols:
-            self.add_columns(slide, cols, (l, t, w, h), rep, idx, body_ph)
-        elif len(figs) > 1:  # several figures side by side (max 3), optional bullets below
-            if body_ph is not None and not text_of(body_ph).strip():
-                self.drop_placeholder(body_ph, rep)
-            n, gap = min(len(figs), 3), int(0.25 * C.IN)
-            fh = h if not bullets else int(h * 0.56)
-            cw = (w - gap * (n - 1)) // n
-            for k, f in enumerate(figs[:n]):
-                self.add_figure(slide, f, (l + k * (cw + gap), t, cw, fh), rep, idx)
-            if bullets:
-                self.add_bullets(slide, None, bullets, (l, t + fh + int(0.1 * C.IN), w, h - fh - int(0.1 * C.IN)),
-                                 rep, idx)
-            if len(figs) > n:
-                rep["flags"].append("%d figures dropped (max 3 side by side)" % (len(figs) - n))
-        elif fig and bullets:
-            gap = int(0.25 * C.IN)
-            lw = int(w * 0.44)
-            self.add_bullets(slide, body_ph, bullets, (l, t, lw, h), rep, idx)
-            self.add_figure(slide, fig, (l + lw + gap, t, w - lw - gap, h), rep, idx)
-        elif fig:
-            if body_ph is not None and not text_of(body_ph).strip():
-                self.drop_placeholder(body_ph, rep)   # figure-only slide: no empty text box
-            self.add_figure(slide, fig, (l, t, w, h), rep, idx)
-        else:
-            self.add_bullets(slide, body_ph, bullets or [body_para], (l, t, w, h), rep, idx)
-        if take:
-            self.add_takeaway(slide, str(take), (l, t + h + int(0.08 * C.IN), w, int(0.55 * C.IN)),
-                              rep, idx)
-
-    def center_if_short(self, shape, fit):
-        """A short list sits in the vertical middle of its area instead of hugging the top."""
-        if fit["need_pt"] <= 0.6 * fit["avail_pt"]:
-            shape.text_frame.vertical_anchor = MSO_ANCHOR.MIDDLE
-
-    def title_size(self, idx):
-        """Fitted title size of slide `idx` (body must stay clearly smaller)."""
-        return self.report["slides"][idx]["fonts"].get("title", self.cap_title)
-
-    def add_bullets(self, slide, body_ph, items, box, rep, idx, heading=None):
-        l, t, w, h = box
-        plain = not any("\n" in x for x in items)
-        if body_ph is not None and (l, t, w, h) == (body_ph.left, body_ph.top, body_ph.width, body_ph.height):
-            start = min(self.inherited_size(slide, body_ph, "bodyStyle") or 20,
-                        self.cap_body, self.title_size(idx) - 8)
-            tf = body_ph.text_frame
-            tf.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
-            for el in tf._txBody.iter(C.qn("a:normAutofit")):
-                for k in ("fontScale", "lnSpcReduction"):
-                    if k in el.attrib:
-                        del el.attrib[k]
-            set_text_keep_style(body_ph, items)
-            lad = C.ladder(start, 12)
-            fit = C.fit_shape(body_ph, lad, self.log, "build", idx, "body")
-            self.center_if_short(body_ph, fit)
-            rep["fonts"]["body"] = fit["size"]
-            self.body_sizes.append(fit["size"])
-        else:
-            if body_ph is not None:  # keep the placeholder (inherited list style), re-size it
-                body_ph.left, body_ph.top, body_ph.width, body_ph.height = [Emu(v) for v in box]
-                start = min(self.inherited_size(slide, body_ph, "bodyStyle") or 20,
-                            self.cap_body, self.title_size(idx) - 8)
-                set_text_keep_style(body_ph, items)
-                tf = body_ph.text_frame
-                tf.auto_size = MSO_AUTO_SIZE.TEXT_TO_FIT_SHAPE
-                fit = C.fit_shape(body_ph, C.ladder(start, 12), self.log, "build", idx, "body")
-                self.center_if_short(body_ph, fit)
-                rep["fonts"]["body"] = fit["size"]
-                self.body_sizes.append(fit["size"])
-            else:
-                tb, fit = self.add_textbox(slide, box, items, min(18, self.cap_body), bullets=plain,
-                                          role="body", idx=idx)
-                self.center_if_short(tb, fit)
-                rep["fonts"]["body"] = fit["size"]
-                self.body_sizes.append(fit["size"])
-                rep["flags"].append("body placed by textbox (no body placeholder)")
-        if not fit["fits"]:
-            rep["flags"].append("body overflow at %dpt" % fit["size"])
-        for b in items:
-            budget = 70 if any(C.is_cjk(c) for c in b) else 150
-            if len(b) > budget:
-                rep["flags"].append("long bullet (%d chars, budget %d)" % (len(b), budget))
-
-    def add_columns(self, slide, cols, box, rep, idx, body_ph=None):
-        l, t, w, h = box
-        cols = cols[:3]
-        gap = int(0.25 * C.IN)
-        cw = (w - gap * (len(cols) - 1)) // len(cols)
-        acc = C.darken_until(self.accent, self.bg)
-        if body_ph is not None:
-            self.drop_placeholder(body_ph, rep)
-        for i, col in enumerate(cols):
-            x = l + i * (cw + gap)
-            lines = [str(col.get("heading", ""))]
-            lines += [str(b) for b in col.get("bullets", [])]
-            tb, fit = self.add_textbox(slide, (x, t, cw, h), lines, min(18, self.cap_body), bullets=True,
-                                       bullets_from=1, bold_first=True, role="body", idx=idx)
-            self.center_if_short(tb, fit)
-            for r in tb.text_frame.paragraphs[0].runs:
-                r.font.color.rgb = RGBColor.from_string(acc)
-                r.font.size = Pt(max(fit["size"] + 2, 16))
-            rep["fonts"]["body"] = fit["size"]
-            self.body_sizes.append(fit["size"])
-
-    def add_takeaway(self, slide, text, box, rep, idx):
-        l, t, w, h = box
-        acc = C.darken_until(self.accent, self.bg)
-        bar = slide.shapes.add_shape(1, Emu(l), Emu(t), Emu(int(0.07 * C.IN)), Emu(h))
-        bar.fill.solid()
-        bar.fill.fore_color.rgb = RGBColor.from_string(acc)
-        bar.line.fill.background()
-        bar.name = "adapt:takeaway-bar"
-        tb, fit = self.add_textbox(slide, (l + int(0.14 * C.IN), t, w - int(0.14 * C.IN), h),
-                                   [str(text)], 16, color=acc, bold_first=True, role="takeaway", idx=idx)
-        tb.text_frame.vertical_anchor = 3  # middle
-        rep["takeaway_size"] = fit["size"]
-
-    def add_table(self, slide, spec, box, rep, idx):
-        l, t, w, h = box
-        for s in list(slide.placeholders):
-            if ptype(s) in ("BODY", "OBJECT") and not text_of(s).strip():
-                self.drop_placeholder(s, rep)
-        header = [str(x) for x in spec["header"]]
-        rows = [[str(c) for c in r] for r in spec["rows"]]
-        n_r, n_c = len(rows) + 1, len(header)
-        gf = slide.shapes.add_table(n_r, n_c, Emu(l), Emu(t), Emu(w), Emu(int(n_r * 0.4 * C.IN)))
-        gf.name = "adapt:table"
-        tbl = gf.table
-        tbl.first_row = True
-        tbl.horz_banding = False
-        # column widths follow the longest cell, with a minimum
-        weights = []
-        for c in range(n_c):
-            longest = max([len(header[c])] + [len(r[c]) for r in rows])
-            weights.append(min(max(longest, 6), 60))
-        tot = float(sum(weights))
-        for c in range(n_c):
-            tbl.columns[c].width = Emu(int(w * weights[c] / tot))
-        size = 14
-        while True:
-            need = 0.0
-            for r in range(n_r):
-                cells = header if r == 0 else rows[r - 1]
-                lines = max(C.count_lines(cells[c], max(tbl.columns[c].width / C.IN * 72 - 14, 20) / size)
-                            for c in range(n_c))
-                need += lines * size * 1.3 + 6
-            if need <= h / C.IN * 72 or size <= 10:
-                break
-            size -= 1
-        for r in range(n_r):          # natural row height (never stretched to fill the page)
-            cells = header if r == 0 else rows[r - 1]
-            lines = max(C.count_lines(cells[c], max(tbl.columns[c].width / C.IN * 72 - 14, 20) / size)
-                        for c in range(n_c))
-            tbl.rows[r].height = Emu(int(max(lines * size * 1.3 + 10, 0.36 * 72) / 72 * C.IN))
-            for c in range(n_c):
-                cell = tbl.cell(r, c)
-                cell.margin_left = cell.margin_right = Emu(int(0.07 * C.IN))
-                cell.margin_top = cell.margin_bottom = Emu(int(0.03 * C.IN))
-                cell.vertical_anchor = 3
-                tf = cell.text_frame
-                tf.word_wrap = True
-                p = tf.paragraphs[0]
+    # body
+    bullets = normalize_bullets(page.get("bullets"))
+    caption_body = None
+    suppress_captions = False
+    if role == "picture":
+        pic_ph = next((p for p in slide.placeholders if ph_type_name(p) == "PICTURE"), None)
+        body_ph = find_placeholder(slide, BODY_TYPES)
+        if (pic_ph is not None and body_ph is not None and body_ph.top is not None
+                and pic_ph.top is not None
+                and body_ph.top >= pic_ph.top + (pic_ph.height or 0) - 182880):
+            # template's "Picture with Caption" layout: body is the caption area
+            caption_body = body_ph
+            suppress_captions = True
+            caps = [f.get("caption") for f in (page.get("figures") or []) if f.get("caption")]
+            body_ph.text_frame.clear()
+            first = True
+            for cap in caps:
+                p = body_ph.text_frame.paragraphs[0] if first else body_ph.text_frame.add_paragraph()
+                first = False
                 run = p.add_run()
-                run.text = cells[c]
-                run.font.size = Pt(size)
-                run.font.bold = r == 0
-                latin, ea = self.new_text_font()
-                set_fonts(run, latin, ea)
-                try:
-                    float(cells[c].replace("%", "").replace(",", ""))
-                    if r > 0:
-                        p.alignment = PP_ALIGN.RIGHT
-                except ValueError:
-                    p.alignment = PP_ALIGN.LEFT
-        rep["fonts"]["table"] = size
-        rep["table"] = {"rows": n_r, "cols": n_c}
-        self.log.add("build", idx, "table", "%dx%d at %dpt" % (n_r, n_c, size))
+                run.text = cap
+                run.font.size = Pt(max(floors["caption"], 10.0))
+            body_ph.name = "PPTX_CAPTION_BODY"
+    reserve_pt = 18.0 if (caption_body is not None and
+                          any(f.get("caption") for f in (page.get("figures") or []))) else 0.0
+    if bullets:
+        if role == "picture" and caption_body is not None:
+            # bullets go beside the picture, never into the caption area
+            pic_ph = next((p for p in slide.placeholders if ph_type_name(p) == "PICTURE"), None)
+            x = pic_ph.left + pic_ph.width + Inches(0.25)
+            w = prs.slide_width - x - Inches(0.35)
+            if w >= Inches(2.0):
+                tb = slide.shapes.add_textbox(x, pic_ph.top, w, pic_ph.height)
+                _fill_body(prs, slide, page, bullets, master_styles, floors, rep, report, tb,
+                           reserve_pt=0.0)
+            else:
+                rep["warnings"].append("BULLETS_OMITTED_PICTURE_LAYOUT: no room beside the picture")
+        elif role == "two_content" and len([p for p in slide.placeholders if ph_type_name(p) in BODY_TYPES]) >= 2 \
+                and page.get("body_idx") is None:
+            bodies = [p for p in slide.placeholders if ph_type_name(p) in BODY_TYPES]
+            half = (len(bullets) + 1) // 2
+            _fill_body(prs, slide, page, bullets[:half], master_styles, floors, rep, report, bodies[0])
+            _fill_body(prs, slide, page, bullets[half:], master_styles, floors, rep, report, bodies[1])
+        else:
+            body = find_placeholder(slide, BODY_TYPES, prefer_idx=page.get("body_idx"))
+            if body is None:
+                body = find_placeholder(slide, ("SUBTITLE",) + BODY_TYPES)
+            if body is None:
+                body = slide.shapes.add_textbox(Inches(0.6), Inches(1.4),
+                                                prs.slide_width - Inches(1.2),
+                                                prs.slide_height - Inches(2.4))
+                report["adaptations"].append({"page": page.get("page_no"),
+                                              "what": "body text box added",
+                                              "why": "layout has no body placeholder"})
+                rep["warnings"].append("NO_BODY_PLACEHOLDER: bullets in a textbox")
+            _fill_body(prs, slide, page, bullets, master_styles, floors, rep, report, body,
+                       reserve_pt=reserve_pt)
+            # picture layout with a tiny body: put the caption in its own textbox
+            # instead of asking for a split that would separate figure and caption
+            if role == "picture" and rep["fit"].get("needs_split") and caption_body is not None:
+                caption_body = None
+                rep["trims"] = []
+                rep["warnings"] = [w for w in rep["warnings"] if not w.startswith("NEEDS_SPLIT")]
+                _fill_body(prs, slide, page, bullets, master_styles, floors, rep, report, body,
+                           reserve_pt=0.0)
 
-    def ensure_png(self, path):
-        """Rasterise vector sources (svg/pdf/eps) so the picture is embeddable; log it."""
-        p = Path(path)
-        ext = p.suffix.lower()
-        if ext in (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".wmf", ".emf"):
-            return p, None
-        target = self.out / "assets" / (p.stem + ".png")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        fitz = C._fitz()
+    place_figures(slide, page.get("figures") or [], prs, layout, layout.slide_master,
+                  floors, rep["figures"], rep["warnings"], caption_body=caption_body,
+                  suppress_captions=suppress_captions)
+    # evidence footer
+    for line in evidence_lines(page):
+        add_textbox(slide, Inches(0.5), prs.slide_height - Inches(0.42),
+                    prs.slide_width - Inches(1.0), Inches(0.32), line,
+                    size_pt=floors["caption"], name="PPTX_EVIDENCE_FOOTER")
+
+    # notes
+    nt = notes_text(page)
+    if nt:
+        slide.notes_slide.notes_text_frame.text = nt
+
+    rep["evidence"] = page.get("evidence")
+    rep["text_hash"] = sha256_text(slide_text(slide))
+    return rep
+
+
+# ---------------------------------------------------------------------------
+# template + budget
+# ---------------------------------------------------------------------------
+def enforce_budget(pages, max_slides, report):
+    content = [p for p in pages if p.get("type") != "backup"]
+    over = len(content) - max_slides
+    if over <= 0:
+        return pages
+    order = {"P3": 0, "P2": 1, "P1": 2, "P0": 3}
+    demoted = []
+    rank = sorted(range(len(pages)), key=lambda i: order.get(pages[i].get("priority", "P1"), 2))
+    for idx in rank:
+        if over <= 0:
+            break
+        p = pages[idx]
+        if p.get("type") in ("title", "closing") or p.get("priority") == "P0" or p.get("type") == "backup":
+            continue
+        p["type"] = "backup"
+        demoted.append({"page": p.get("page_no"), "title": p.get("title"),
+                        "priority": p.get("priority", "P1")})
+        over -= 1
+    if demoted:
+        report["demotions"] = demoted
+        report["warnings"].append("slide budget exceeded: %d page(s) demoted to backup" % len(demoted))
+    return pages
+
+
+def reorder_backups(pages, report):
+    backups = [p for p in pages if p.get("type") == "backup"]
+    others = [p for p in pages if p.get("type") != "backup"]
+    if backups and pages and pages[-1].get("type") != "backup":
+        report["backup_pages_moved_to_end"] = [p.get("page_no") for p in backups]
+        return others + backups
+    return pages
+
+
+def load_template(path, report):
+    if path and os.path.isfile(path):
         try:
-            if ext == ".svg" and fitz:
-                with fitz.open(str(p)) as d:
-                    d[0].get_pixmap(dpi=300).save(str(target))
-                return target, "svg->png@300dpi"
-            if ext == ".pdf" and fitz:
-                with fitz.open(str(p)) as d:
-                    d[0].get_pixmap(dpi=300).save(str(target))
-                return target, "pdf->png@300dpi"
-            if ext in (".eps", ".ps", ".pdf"):
-                import subprocess
-                tool = "pdftops" if ext == ".pdf" else "gs"
-                cmd = [tool] + (["-q", "-dNOPAUSE", "-dBATCH", "-dEPSCrop", "-sDEVICE=png16m",
-                                 "-r300", "-sOutputFile=" + str(target), str(p)]
-                                if tool == "gs" else ["-r", "300", "-png", str(p), str(target)])
-                subprocess.run(cmd, check=True, capture_output=True, timeout=120)
-                return target, "eps->png@300dpi"
-        except Exception as e:
-            raise BuildError("cannot rasterise %s (%s)" % (p.name, e))
-        raise BuildError("unsupported image type: %s (svg/pdf need PyMuPDF)" % ext)
+            prs = open_pptx(path)
+            clear_slides(prs)
+            report["template"] = {"path": os.path.abspath(path), "sha256": sha256_file(path),
+                                  "source": "case template", "sample_slides_cleared": True,
+                                  "slide_size_emu": [prs.slide_width, prs.slide_height]}
+            return prs
+        except AdaptError as exc:
+            report["warnings"].append("TEMPLATE_UNREADABLE:%s - using default template (%s)" % (path, exc))
+    elif path:
+        report["warnings"].append("TEMPLATE_MISSING:%s - using default template" % path)
+    report["template"] = {"source": "default python-pptx template"}
+    return None
 
-    def add_figure(self, slide, fig, box, rep, idx):
-        l, t, w, h = box
-        path = Path(fig.get("path", ""))
-        caption = str(fig.get("caption") or "")
-        source = str(fig.get("source") or "")
-        fig_id = str(fig.get("fig_id") or "")
-        if not path.is_file():
-            rep["flags"].append("figure file missing: %s" % path)
-            self.log.add("build", idx, "figure_missing", str(path), "error")
-            self.add_textbox(slide, (l, t, w, h), ["[Figure unavailable: %s]" % path.name], 14,
-                             color=self.muted, role="figure-missing", idx=idx)
-            return
-        try:
-            png, conv = self.ensure_png(path)
-        except BuildError as e:
-            rep["flags"].append(str(e))
-            self.log.add("build", idx, "figure_unsupported", str(e), "error")
-            return
-        if conv:
-            self.log.add("build", idx, "figure_rasterised", "%s: %s" % (path.name, conv), "warning")
-            rep["flags"].append("figure rasterised (%s)" % conv)
-        cap_lines = []
-        if caption or fig_id:
-            cap_lines.append((fig_id + " | " if fig_id else "") + caption)
-        if source:
-            cap_lines.append("Source: " + source)
-        cap_h = int((0.26 + 0.2 * len(cap_lines)) * C.IN) if cap_lines else 0
-        ibox = (l, t, w, h - cap_h)
-        pic = slide.shapes.add_picture(str(png), Emu(l), Emu(t), Emu(ibox[2]), Emu(ibox[3]))
-        iw, ih = pic.image.size
-        ratio = iw / float(ih)
-        mode = fig.get("fit", "contain")
-        if mode == "contain":  # never distort: fit inside the box, centred
-            bw, bh = ibox[2], ibox[3]
-            if bw / float(bh) > ratio:
-                nh, nw = bh, int(bh * ratio)
-            else:
-                nw, nh = bw, int(bw / ratio)
-            pic.left, pic.top = Emu(l + (bw - nw) // 2), Emu(t + (bh - nh) // 2)
-            pic.width, pic.height = Emu(nw), Emu(nh)
-        elif mode == "fill":   # cover the box, crop symmetrically
-            pic.width, pic.height = Emu(ibox[2]), Emu(ibox[3])
-            box_ratio = ibox[2] / float(ibox[3])
-            if box_ratio > ratio:
-                c = (1 - ratio / box_ratio) / 2
-                pic.crop_top = pic.crop_bottom = c
-            else:
-                c = (1 - box_ratio / ratio) / 2
-                pic.crop_left = pic.crop_right = c
-        pic.name = "Figure: %s" % (fig_id or png.stem)
-        dpi = iw / (pic.width / float(C.IN))
-        rep["images"].append({"figure": fig_id, "file": str(png.name), "mode": mode,
-                              "native_px": [iw, ih], "shown_in": [round(pic.width / float(C.IN), 2),
-                                                                    round(pic.height / float(C.IN), 2)],
-                              "effective_dpi": round(dpi)})
-        if dpi < 96:
-            rep["flags"].append("low figure resolution (%.0f dpi)" % dpi)
-        if cap_lines:
-            self.add_textbox(slide, (l, t + ibox[3], w, cap_h), cap_lines, 12,
-                             color=self.muted, role="caption", idx=idx, shrink_after_first=3)
 
-    # ------------------------------------------------------------ finalise
-    def finalise(self):
-        prs, log = self.prs, self.log
-        keep = [int(k) for k in (self.plan.get("keep_original_slides") or [])]
-        for i in range(len(self.orig) - 1, -1, -1):
-            if i not in keep:
-                delete_slide(prs, i)
-            else:
-                log.add("finalise", i + 1, "original_slide_kept", "template slide %d kept" % (i + 1))
-        if keep:
-            log.add("finalise", None, "kept_slides_first",
-                    "kept template slides stay first: %s" % keep)
-        sw, sh = prs.slide_width, prs.slide_height
-        mode = self.args.page_numbers
-        want = (self.plan.get("page_numbers") in (True, "true")) if mode == "auto" else (mode == "on")
-        new_slides = [s for s in prs.slides if all(s._element is not o._element for o in self.orig)]
-        for slide, rep in zip(new_slides, self.report["slides"]):
-            if slide._element.xpath(".//a:fld[@type='slidenum']"):
+def main(argv=None):
+    force_utf8_stdout()
+    from pptx import Presentation
+    from pptx.util import Pt
+    ap = argparse.ArgumentParser(description="Template-faithful academic deck assembler")
+    ap.add_argument("--outline", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--template", default=None)
+    ap.add_argument("--max-slides", type=int, default=0)
+    ap.add_argument("--report", default=None)
+    ap.add_argument("--floor-title", type=float, default=DEFAULT_FLOORS["title"])
+    ap.add_argument("--floor-body", type=float, default=DEFAULT_FLOORS["body"])
+    ap.add_argument("--floor-caption", type=float, default=DEFAULT_FLOORS["caption"])
+    ap.add_argument("--fix-contrast", action="store_true")
+    ap.add_argument("--footer", default=None)
+    ap.add_argument("--no-footer", action="store_true")
+    args = ap.parse_args(argv)
+    floors = {"title": args.floor_title, "body": args.floor_body, "caption": args.floor_caption}
+
+    if not os.path.isfile(args.outline):
+        print(json.dumps({"status": "error", "reason": "OUTLINE_NOT_FOUND:%s" % args.outline},
+                         ensure_ascii=False))
+        return 2
+    try:
+        with open(args.outline, "r", encoding="utf-8") as fh:
+            outline = json.load(fh)
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"status": "error", "reason": "OUTLINE_UNREADABLE:%s" % type(exc).__name__},
+                         ensure_ascii=False))
+        return 2
+    for key in ("case_id", "pages"):
+        if key not in outline:
+            print(json.dumps({"status": "error", "reason": "outline missing key %r" % key}))
+            return 2
+    pages = outline["pages"]
+    for i, p in enumerate(pages, 1):
+        if "title" not in p:
+            print(json.dumps({"status": "error", "reason": "page %d has no title" % i}))
+            return 2
+
+    report = {"case_id": outline.get("case_id"), "mode": "new", "template": {},
+              "adaptations": [], "warnings": [], "demotions": [], "figure_status": [],
+              "layout_usage": [], "slides": [], "needs_split_slides": [], "floors_pt": floors,
+              "hard_rules": ["safe_add_slide(layout) real layout clones",
+                             "no font names / RGB colors written; sizes only, via the ladder",
+                             "images aspect-preserved (placeholder center-crop or native fit)"]}
+    prs = load_template(args.template, report)
+    if prs is None:
+        prs = Presentation()
+    master = prs.slide_masters[0]
+    master_styles = master_text_styles(master)
+    if args.max_slides:
+        pages = enforce_budget(pages, args.max_slides, report)
+    pages = reorder_backups(pages, report)
+
+    total = len(pages)
+    for n, page in enumerate(pages, 1):
+        rep = build_page(prs, page, master_styles, floors, report, args)
+        rep["slide_no"] = n
+        # footer + page number (consistent batch-wide furniture)
+        if not args.no_footer:
+            _add_furniture(prs, prs.slides[len(prs.slides) - 1], page, n, total, args, floors, report)
+        report["slides"].append(rep)
+
+    if args.fix_contrast:
+        _fix_contrast_deck(prs, report)
+
+    try:
+        d = os.path.dirname(os.path.abspath(args.out))
+        if d:
+            os.makedirs(d, exist_ok=True)
+        prs.core_properties.title = outline.get("deck_title") or outline.get("case_id") or "Academic deck"
+        prs.save(args.out)
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"status": "failed", "reason": "SAVE_FAILED:%s" % type(exc).__name__},
+                         ensure_ascii=False))
+        return 2
+
+    report["needs_split_slides"] = [s["page"] or (i + 1) for i, s in enumerate(report["slides"])
+                                    if s.get("fit", {}).get("needs_split")]
+    report["deck"] = os.path.abspath(args.out)
+    report["slide_count"] = len(report["slides"])
+    report["template"] = report.get("template", {})
+    report["status"] = "partial" if (report["needs_split_slides"] or report["warnings"] or
+                                     any(s["warnings"] for s in report["slides"])) else "ok"
+    if args.report:
+        write_json(args.report, report)
+    print(json.dumps({k: report[k] for k in ("status", "deck", "slide_count", "needs_split_slides")} |
+                     {"warnings": report["warnings"] + [w for s in report["slides"] for w in s.get("warnings", [])]},
+                     ensure_ascii=False, indent=2))
+    return 0
+
+
+def _add_furniture(prs, slide, page, n, total, args, floors, report):
+    from pptx.util import Inches, Pt
+    layout = slide.slide_layout
+    # slide number: use the layout's slide-number placeholder geometry when present
+    sn = None
+    for ph in layout.placeholders:
+        if ph_type_name(ph) == "SLIDE_NUMBER":
+            sn = ph
+            break
+    if (sn is not None and sn.left is not None and sn.top is not None
+            and sn.left > 0 and sn.top > 0):
+        left, top, width, height = sn.left, sn.top, sn.width or Inches(0.6), sn.height or Inches(0.3)
+    else:
+        left, top, width, height = (prs.slide_width - Inches(0.9),
+                                    prs.slide_height - Inches(0.45), Inches(0.6), Inches(0.3))
+    tb_num = add_slide_number_field(slide, left, top, width, height, floors["caption"], n)
+    tb_num.name = "PPTX_FURNITURE_SLIDENUM"
+    footer_text = args.footer if args.footer is not None else page.get("footer")
+    if footer_text:
+        add_textbox(slide, Inches(0.5), prs.slide_height - Inches(0.45),
+                    prs.slide_width - Inches(1.6), Inches(0.3), footer_text,
+                    size_pt=floors["caption"], name="PPTX_FURNITURE_FOOTER")
+
+
+def _fix_contrast_deck(prs, report):
+    """Raise text contrast to >=4.5 using theme colors; recorded, never RGB."""
+    from pptx.dml.color import MSO_THEME_COLOR
+    from pptx.util import Pt
+    fixes = []
+    for master in prs.slide_masters:
+        styles = master_text_styles(master)
+        themes = {t["master"]: t for t in theme_of(prs)}
+        colors = (themes.get(master.name or "Slide Master") or {}).get("colors", {})
+        for slide in prs.slides:
+            if slide.slide_layout.slide_master != master:
                 continue
-            if rep["role"] in ("cover",) or not want:
-                continue
-            box = (sw - int(1.5 * C.IN), sh - int(0.48 * C.IN), int(0.9 * C.IN), int(0.3 * C.IN))
-            latin, ea = self.new_text_font()
-            tb = slide.shapes.add_textbox(*[Emu(v) for v in box])
-            tb.name = "adapt:page-number"
-            p = tb.text_frame.paragraphs[0]
-            p.alignment = PP_ALIGN.RIGHT
-            fld = p._p.makeelement(C.qn("a:fld"), {
-                "id": "{%s}" % str(uuid.uuid4()).upper(), "type": "slidenum"})
-            rPr = fld.makeelement(C.qn("a:rPr"), {"lang": "en-US", "sz": "1100"})
-            fill = rPr.makeelement(C.qn("a:solidFill"), {})
-            clr = fill.makeelement(C.qn("a:srgbClr"), {"val": self.muted})
-            fill.append(clr)
-            rPr.append(fill)
-            rPr.append(rPr.makeelement(C.qn("a:latin"), {"typeface": latin or "Arial"}))
-            rPr.append(rPr.makeelement(C.qn("a:ea"), {"typeface": ea or ""}))
-            fld.append(rPr)
-            t = fld.makeelement(C.qn("a:t"), {})
-            t.text = "\u2039#\u2039"
-            fld.append(t)
-            p._p.append(fld)
-        short = self.plan.get("deck", {}).get("short_title")
-        if short:
-            for slide, rep in zip(new_slides, self.report["slides"]):
-                if rep["role"] in ("cover",):
+            slide_no = list(prs.slides).index(slide) + 1
+            bg = slide_background_hex(slide, master, colors)
+            for shp in slide.shapes:
+                if not getattr(shp, "has_text_frame", False) or not shp.has_text_frame:
                     continue
-                box = (int(0.6 * C.IN), sh - int(0.48 * C.IN), int(6 * C.IN), int(0.3 * C.IN))
-                self.add_textbox(slide, box, [str(short)], 10, color=self.muted, role="footer", idx=None)
-        self.patch_theme()
-        prs.save(str(self.out / "deck.pptx"))
-        self.report["slide_count"] = len(prs.slides)
-        self.report["font_fallbacks"] = getattr(self, "substitutions", {})
-        self.report["theme"] = {"fonts": {"latin": self.theme_latin, "ea": self.theme_ea},
-                                "colors": getattr(self, "clr", {}), "background": getattr(self, "bg", None)}
-        self.report["font_discovery"] = "ok" if getattr(self, "discovery", False) else "unavailable"
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--template", required=True, help="template or starting deck (.pptx)")
-    ap.add_argument("--plan", required=True, help="content_plan.json")
-    ap.add_argument("--out", required=True, help="output directory")
-    ap.add_argument("--font-policy", default="substitute-missing", choices=["substitute-missing", "keep"])
-    ap.add_argument("--page-numbers", default="auto", choices=["auto", "on", "off"])
-    ap.add_argument("--max-bullets", type=int, default=6, help="bullets per slide before overflow moves to notes")
-    a = ap.parse_args()
-    b = Builder(a)
-    for i, spec in enumerate(b.plan["slides"]):
-        try:
-            b.build(i, spec)
-        except Exception as e:  # keep the rest of the deck; report honestly
-            b.report["errors"].append({"index": i, "id": spec.get("id"), "error": str(e),
-                                       "trace": traceback.format_exc()[-600:]})
-            b.log.add("build", i, "slide_failed", str(e), "error")
-    b.finalise()
-    status = "partial" if (b.report["errors"] or any(
-        f.endswith("overflow") or "overflow at" in f for s in b.report["slides"] for f in s["flags"])) else "built"
-    b.report["status"] = status
-    for it in b.log.items:  # slide numbers are 1-based, like every other record
-        if isinstance(it["slide"], int) and it["step"] in ("build", "fonts", "layout"):
-            it["slide"] += 1
-    b.log.save()
-    C.save_json(b.report, b.out / "build_report.json")
-    print("BUILD %s: %d slides -> %s" % (status.upper(), b.report.get("slide_count", 0), b.out / "deck.pptx"))
-    for s in b.report["slides"]:
-        if s["flags"]:
-            print("  slide %d (%s): %s" % (s["index"] + 1, s["role"], "; ".join(s["flags"])))
-    for e in b.report["errors"]:
-        print("  FAILED slide %d: %s" % (e["index"] + 1, e["error"]))
+                for p in shp.text_frame.paragraphs:
+                    for r in p.runs:
+                        if not r.text.strip():
+                            continue
+                        col = effective_text_color(r, shp, slide.slide_layout, master, colors)
+                        ratio = contrast_ratio(col, bg) if col and bg else None
+                        if ratio is not None and ratio < 4.5:
+                            best, best_ratio = None, ratio
+                            for key in ("lt1", "dk1", "lt2", "dk2"):
+                                cand = colors.get(key)
+                                cr = contrast_ratio(cand, bg) if cand and bg else None
+                                if cr and cr > best_ratio:
+                                    best, best_ratio = key, cr
+                            if best:
+                                r.font.color.theme_color = {
+                                    "lt1": MSO_THEME_COLOR.BACKGROUND_1,
+                                    "dk1": MSO_THEME_COLOR.TEXT_1,
+                                    "lt2": MSO_THEME_COLOR.BACKGROUND_2,
+                                    "dk2": MSO_THEME_COLOR.TEXT_2}[best]
+                                fixes.append({"slide": slide_no, "from": col,
+                                              "to": best, "contrast": best_ratio})
+    report["contrast_fixes"] = fixes
+    if fixes:
+        report["warnings"].append("CONTRAST_FIXED: %d runs raised to >=4.5 with theme colors" % len(fixes))
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

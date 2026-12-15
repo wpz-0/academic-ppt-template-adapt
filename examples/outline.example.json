@@ -1,0 +1,80 @@
+{
+  "case_id": "EXAMPLE-NOT-A-REAL-CASE",
+  "deck_title": "示例：低秩适配的参数效率（示意，非正式案例结果）",
+  "template": "/input/template.pptx",
+  "max_slides": 4,
+  "pages": [
+    {
+      "page_no": 1,
+      "type": "title",
+      "layout": "Title Slide",
+      "priority": "P0",
+      "title": "低秩适配在 1% 参数量下保持 98% 的全量微调效果",
+      "subtitle": "示例作者 · 示例单位 · 2026-01-01（示意）",
+      "bullets": [],
+      "figures": [],
+      "evidence": [
+        {"locator": "example.pdf p.1 Abstract", "quote": "LoRA reduces the number of trainable parameters by 100 times.", "strength": "direct"}
+      ],
+      "notes": "开场：今天报告的问题是——能否只训练极少量参数就保持全量微调效果。先给结论：在示例设置下，1% 参数量保留了 98% 的效果。接下来用四页说明方法、主结果与边界。",
+      "qa": []
+    },
+    {
+      "page_no": 2,
+      "type": "content",
+      "layout": "Title and Content",
+      "priority": "P0",
+      "title": "方法：冻结主干，只训练低秩分解的两条支路",
+      "bullets": [
+        {"level": 0, "text": "冻结预训练权重 W，仅训练 A∈R^{r×d} 与 B∈R^{d×r}（示意）"},
+        {"level": 1, "text": "前向为 W x + B A x，r 远小于 d（示意）"},
+        {"level": 0, "text": "推理时可将 BA 合并回 W，不增加延迟（示意）"}
+      ],
+      "figures": [
+        {"path": "/app/work/figures/fig_p02_01.png", "caption": "图1 低秩适配结构示意（来源：example.pdf p.2 Figure 1）", "status": "available", "locator": "example.pdf p.2 Figure 1"}
+      ],
+      "evidence": [
+        {"locator": "example.pdf p.2 §3", "quote": "we freeze the pre-trained weights and only train the low-rank decomposition.", "strength": "direct"}
+      ],
+      "notes": "这一页讲方法。指向图1：灰色是冻结的主干，蓝色是两条低秩支路。关键点是 r 很小，所以可训练参数从 d 平方降到 2dr。推理时可以把两条支路合并，所以不增加部署成本。",
+      "qa": [{"q": "为什么低秩假设成立？", "a": "材料只报告了经验结果，未给出理论证明；这一点在限制页说明。"}]
+    },
+    {
+      "page_no": 3,
+      "type": "picture",
+      "layout": "Picture with Caption",
+      "priority": "P0",
+      "title": "主结果：参数量降至 1%，指标保留 98%",
+      "bullets": [
+        {"level": 0, "text": "可训练参数：全量 100% → 1.0%（示意数值）"},
+        {"level": 0, "text": "主指标：100% → 98.2%（示意数值）"}
+      ],
+      "figures": [
+        {"path": "/app/work/figures/fig_p03_01.png", "caption": "图2 参数量-指标关系（来源：example.pdf p.3 Figure 2）", "status": "available", "locator": "example.pdf p.3 Figure 2"}
+      ],
+      "evidence": [
+        {"locator": "example.pdf p.3 Table 1", "quote": "LoRA achieves 98.2% of full fine-tuning with 1.0% trainable parameters.", "strength": "direct"}
+      ],
+      "notes": "这是主结果页。先读图2的横轴和纵轴：横轴是可训练参数比例，纵轴是相对全量微调的指标。蓝点在 1% 处达到 98.2%。注意这是示例数值，正式报告以源论文为准。",
+      "qa": []
+    },
+    {
+      "page_no": 4,
+      "type": "closing",
+      "layout": "Title Slide",
+      "priority": "P1",
+      "title": "结论：参数高效适配可行，但外推边界需验证",
+      "subtitle": "限制：示例仅覆盖单一下游任务；跨任务与跨语言尚未验证（示意）",
+      "bullets": [],
+      "figures": [],
+      "evidence": [
+        {"locator": "example.pdf p.6 Limitations", "quote": "Our evaluation is limited to a single downstream task.", "strength": "direct"}
+      ],
+      "notes": "收尾：三点结论——方法有效、成本可控、边界清楚。最后强调限制：只验证了一个任务，跨任务与跨语言还需要实验。谢谢，欢迎提问。",
+      "qa": [{"q": "换任务还有效吗？", "a": "材料未报告；这是明确的限制，不在本页声称。"}]
+    }
+  ],
+  "cut_log": [
+    {"content": "训练超参数表", "reason": "时间预算不足，属于 P2 细节", "where": "未上页；正式报告可放 backup"}
+  ]
+}

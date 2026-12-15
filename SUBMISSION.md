@@ -1,88 +1,134 @@
-# SUBMISSION — 学术 PPT 模板与格式适配（ppt-710fbc72）
-
-作品：`academic-ppt-adapt`，一个可被 Agent 加载的 Skill。把论文/研究材料套进**指定的真实模板**，交付可编辑的 pptx、与之一致的 PDF/PNG、逐页证据映射和逐页版式变更记录。
+# SUBMISSION — 学术 PPT 模板与格式适配 Skill
 
 ## 好任务：这道题解决什么真实问题
 
-科研人员换一套会议或单位模板时，问题不是“换个配色”。母版、版式、标题带和页内空间都变了：照搬旧稿会出现标题折成三行、正文被压到不可读、图表被拉伸、图号与正文对不上，而且往往只有前几页被认真改过，其余页仍是旧样式。导出 PDF 后还会出现字体被替换、图片丢失。
+科研人员把一篇论文或一份研究材料整理成组会/答辩/评审汇报时，通常要同时处理四件事：
+把内容压缩成一条可讲的主线、把内容放进课题组或单位的固定模板、保证图表与数字经得起追问、
+以及导出后字体和版式不跑样。现有 Agent 的常见失败并不是"不会写 PPT"，而是：
 
-现有做法难以进入真实科研流程，原因是三件事没有被固定下来：**模板是否被真正继承**（母版/版式/占位符关系可查）、**页面内容是否能回到原文**（数字、图号、结论有定位）、**整册结果是否可复跑核对**（每一处版式调整都有记录，导出件与源文件一致）。本题把这三点变成可验证的交付要求，所以值得做。
+- 把论文整段粘进默认模板，母版/版式/占位符并没有真正继承；
+- 文本框溢出后靠把字号压到 8–10pt 硬塞；
+- 图片被拉伸变形，图号与正文引用错位；
+- 只修好封面和前三页，其余页面仍是旧模板；
+- 交付只有 pptx，没有导出件、没有逐页来源，无法复核。
+
+这道题要求把"模板套用、版式约束、字体颜色、图表适配、批量一致性、导出渲染"做成
+可被 Agent 调用、可被他人复跑的流程。它值得做，因为学术汇报是科研协作的高频动作，
+而"看起来像一份 PPT"与"能进入真实科研流程"之间，差的正是可编辑性、证据映射和导出一致性。
 
 ## 好作品：Skill 怎么用
 
-### 调用方式
+### 入口与流程
 
-```bash
-python scripts/inspect_case.py --input-dir /input --out WORK [--template 模板.pptx]   # 1 环境、输入、模板结构
-python scripts/extract_assets.py --input-dir /input --out WORK                        # 2 分页文本、图表裁剪、图表索引
-# 3 Agent 阅读材料后先写行式大纲 outline.txt，再转换（也可以直接写 JSON）
-python scripts/make_plan.py outline.txt --out content_plan.json
-python scripts/run_pipeline.py --template 模板.pptx --plan content_plan.json \
-       --out OUT --work WORK --case /input/case.json --source-text WORK/source_text     # 4-5 构建、检查、导出
-```
+入口是 `SKILL.md`。Agent 读取 `/input/case.json` 与 `task.md` 后，按七步执行：
 
-Agent 先看整册缩略总览 `OUT/contact/contact-NN.png`（每张 6 页），再打开需要核对的单页图 `OUT/png/slide-NNN.png`，只修改计划并重跑（通常 2～3 次流水线即可），最后得到 `result.json`。
+1. 读输入、判断"新建"还是"改编既有 deck"，先写保底 `result.json`；
+2. `parse_materials.py` 索引材料（逐页文本、题注、sha256）；
+   `inspect_template.py` 生成模板能力清单（母版/版式/占位符/主题字体与颜色/字号阶梯/异常）；
+   `extract_figures.py` 从 PDF 裁出候选图并记录页码与 bbox；
+3. Agent 按 `references/content-playbook.md` 写事实底稿、定主线与页计划；
+4. Agent 写 `outline.json`：每页一句主张、≤5 条要点、1 张主图、
+   `evidence`（locator + 逐字 quote + strength）、讲稿与问答；
+5. `build_deck.py` 在模板内装配：真实版式克隆、容量阶梯（裁剪→缩字号但不低于地板→拆页）、
+   图片保纵横比、统一页脚/页码、备注写入 notes；
+   若案例给了起始 deck，则改用 `edit_deck.py`，只改要求改的页并给出未改动页的保留证明；
+6. `render_preview.py` 导出 PDF/PNG/contact sheet，`check_deck.py` 做整册审计；
+7. `verify_evidence.py` 核验引文、数字与图号，`check_result.py` 校验 `result.json` 契约。
 
-### 输入与输出
+### 输入输出
 
-- 输入：论文 PDF（或 DOCX/PPTX/文本材料）、模板或起始稿 pptx、`case.json`/`task.md` 中的页数、听众、时长约束。
-- 输出：`deck.pptx`（可编辑）、`deck.pdf`、`png/` 逐页渲染图、`contact/` 缩略总览、`content_plan.json`、`result.json`（状态、输入输出、逐页证据映射、不确定性、变更记录）、`checks.json`、`build_report.json`、`changelog.json`、`export_report.json`。
+- 输入：`case.json`（case_id、材料路径、模板路径、受众/时长/页数、output_contract）、
+  论文/材料 PDF 或文本、模板 pptx、可选的起始 deck。
+- 输出：`/app/output/deck.pptx`、`previews/deck.pdf`、逐页 PNG、`contact_sheet.png`、
+  `result.json`（契约字段 + 页级证据映射 + 渲染记录 + 不确定性 + 变更记录）、
+  `outline.md`（人类可读的大纲与版式映射表）。
+- 适用：给定模板 + 材料 + 受众/时长/页数约束的学术汇报；换模板重跑，产出自动跟随主题。
+- 不适用：无模板的通用 PPT 生成、论文精读本身、科研绘图素材生产。
 
-### 关键方法
+### 关键设计
 
-1. **模板真实继承**：每页都通过模板版式创建，或深拷贝模板示例页（形状、关系、背景）并仍绑定同一版式；克隆页的文字按“保留原段落与字体格式”逐段替换。不改幻灯片尺寸、不重建主题色、不删母版装饰。模板缺标题/正文占位符时在版心内用主题字体文本框补位并记录。
-2. **可解释的字号阶梯**：宽屏标题 ≤ 36pt、正文 ≤ 24pt（窄屏 28pt / 18pt），正文不大于标题 − 8pt，图注 12pt、来源 9pt、页码 11pt；起始值取“模板继承字号”与上限的较小者，放不下时按 0.9→0.8→0.7→0.62 倍下调并逐条记录所需高度与可用高度。标题超过两行时先拆成“标题 + 副标题”，而不是一味缩小；内容较少的页在内容区垂直居中。
-3. **图表适配**：从 PDF 自动找出图表区域（嵌入位图 + 聚类矢量线条，并并入刻度与图例文字），关联最近的 `Figure/Fig./Table/图/表` 图注，生成带页码与坐标的图表索引；识别不准时用 `crop_figure.py` 按页码与位置手动裁剪并登记。嵌入时等比缩放居中，记录原始像素、显示尺寸、有效分辨率；支持单图、左文右图和 2～3 张图并排（各带图注与来源）；矢量图转 300 dpi 位图并记录；图注沿用原文图号并附 `Source: 页码/图表号`。
-4. **字体与颜色**：新文字使用主题字体与主题色；主题字体在本机缺失时在主题字体方案层替换为已安装的同类字体（保留 `+mn-lt/+mn-ea` 继承关系），强调色对比度不足 4.5:1 时自动加深，全部写入变更记录。
-5. **整册一致性与核验**：非封面页统一页码与页脚短标题，空占位符一律删除；检查脚本核对模板继承、形状越界、图片变形、文本溢出估算、正文数字能否在原文逐字找到、图号引用是否有对应图、pptx/PDF/PNG 页数与标题是否一致、PDF 内嵌字体是否被替换、环境是否有中文字体。导出后的逐页图自动拼成缩略总览，Agent 看一两张图就能发现版面问题。
+- **模板能力清单**：`inspect_template.py` 把"这个模板到底能做什么"变成机器可读的
+  manifest（每个版式的占位符、几何、默认字号、角色匹配分、异常），后续版式选择与
+  继承审计都以它为依据，而不是凭记忆猜版式名。
+- **容量阶梯**：先用真实字体度量估算文本高度（CJK 感知），装不下时按
+  "裁剪深层要点 → 等比缩字号但不低于 14pt → 标记 needs_split 由 Agent 拆页"处理，
+  绝不把字号压到不可读。
+- **零硬编码视觉**：装配脚本不写字体名、不写 RGB 颜色，只写字号并全部记录；
+  对比度不足时用主题色（lt1/dk1）修复并记录。
+- **改编模式**：`edit_deck.py` 支持 replace_slide / insert / delete / set_layout /
+  update_text / replace_picture / move，逐操作记录前后文本哈希；
+  `preservation` 证明未要求改动的页没有被意外修改。
+- **证据闭环**：每页 evidence 必须给 locator + 逐字 quote；`verify_evidence.py`
+  检查引文是否逐字出现、页上数字是否有出处、图号是否存在。
 
-### 适用条件与依赖
+## 好效果：对照与证据
 
-- Python 3.8+，`python-pptx`（必需，缺失时脚本给出安装命令）；PDF 文本与渲染依次尝试 `PyMuPDF`、poppler、Ghostscript、`pypdfium2`、`pypdf`（均可选，一个都没有时跳过 PDF 提取并记录）；LibreOffice（导出，Windows 上可回退到 PowerPoint COM）；`Pillow`（拼总览图，可选）；`fc-list` 等字体发现工具（可选，缺失时不做字体替换并记录“无法发现字体”）。
-- 资源共 18 个 UTF-8 文本文件（含 `SKILL.md`、`SUBMISSION.md`、`GITHUB_URL.txt`），约 180KB，无二进制、无外部下载。
+### 本地合成对照（非平台正式评测）
 
-## 好效果：对比与证据
+在 `local_tests/ppt710/` 的合成论文与默认模板上，用同一份检查器对比两份 5 页 deck：
 
-**说明**：平台的基础 Agent / Skill Agent 对照与打分由组织方在 3 个固定案例上生成，我没有这些对照结果，这里不提供、也不推测平台分数。以下是我在开发机上实际运行得到的证据，任何人可用 `examples/make_demo_inputs.py` 复现。
-
-| 运行 | 输入 | 结果 |
+| 指标 | 朴素基线（整段粘贴、9pt、硬编码字体/颜色、拉伸图片、无备注） | 本 Skill 产物 |
 |-|-|-|
-| 示例流程（JSON 计划） | 自建模板（1 母版、11 版式、2 张示例页）+ 8 页英文计划 | `complete`：8 页 pptx、8 页 PDF、8 张 PNG、2 张总览图，页数一致；克隆页保留模板的标题带装饰线；SVG 图转位图有记录 |
-| 大纲流程 | 同一模板 + 8 页行式大纲（经 `make_plan.py` 转换） | `complete`：8 页全部渲染；第 7 页两张图并排并各带图注与来源；短内容页在内容区垂直居中 |
-| 中文内容 + 论文 PDF | 同一模板 + 从样例论文 PDF 提取的图表 + 7 页中文计划 | 7 页全部渲染正常；正文数字 `71.2%`、`79.3%`、`5`、`0` 均可在原文逐字找到 |
-| 手动裁剪 | 样例论文 PDF 第 2 页，按比例框裁剪 | 裁剪成功并写入图表索引（页码、路径、图号、方式） |
-| 异常注入 | 故意引用不存在的图片 | 状态降为 `partial`，`result.json` 列出“第 6 页图片文件缺失”，其余 6 页正常交付 |
+| error 级问题 | 6 | 0 |
+| warning 级问题 | 20 | 0 |
+| 硬编码字体覆盖 | 10 处 | 0 |
+| 硬编码颜色覆盖 | 5 处 | 0 |
+| 缺备注页 | 5 | 0 |
+| 使用的版式 | 仅 Blank | Title Slide / Title and Content / Picture with Caption / Two Content |
 
-单册耗时：8 页约 2 分钟（本机 PowerPoint 导出占绝大部分），模型只需写一份计划并运行 2～3 次流水线。
+对照数据见 `examples/local_ab_comparison.json`。该基线是刻意构造的反例，
+不是平台的基础 Agent；平台会用自己的固定案例生成正式对照。这里只说明检查器能识别
+题面点名的失败模式，且本 Skill 的装配路径能避开它们。
 
-相对“把论文粘进默认模板”的常见做法，本作品稳定保证的是：每页都绑定模板版式、没有图片变形、没有残留空占位符、每处字号调整和字体替换都有记录、导出件与 pptx 逐页一致、页内数字可回溯到原文。这些是基础 Agent 难以每次都稳定做到、而本 Skill 通过脚本确定性完成的部分。
+### 与评分维度的对应
 
-### 已知限制
+- 实际效果（40）：`layout_usage` 证明版式真实继承；`page_evidence_map` 与
+  `verify_evidence.py` 证明内容与源材料一致；页型覆盖封面到结论；
+  `build_report.json` / `check_report.json` / `render_report.json` 支持他人复跑。
+- 使用增益（25）：一次装配 + 至多两轮修复；容量阶梯减少人工返工；
+  改编模式避免整册重排；所有修复都有机器可读记录，增益可验证。
+- 创新增益（15）：模板能力清单 + 异常感知映射、CJK 文本度量与容量阶梯、
+  零硬编码装配、证据机器核验、改编模式的保留证明，都是基础 Agent 难以稳定实现的能力。
+- 可靠体验（10）：`SKILL.md` 给出触发条件、完整命令与异常码；脚本对缺模板、
+  缺版式、缺图、缺渲染器都有显式降级路径；`check_result.py` 在提交前拦截契约缺口。
+- 生态贡献（10）：`README.md`、`references/` 四份规则文档、`examples/` 最小示例、
+  合成 A/B 对照与本地测试脚本（测试脚本不随包提交），可直接复用。
 
-- 文本溢出与字号适配基于字体度量估算，不是像素级测量，最终以导出的 PNG 为准。
-- 导出路径只在 Windows + PowerPoint 环境下实跑验证；LibreOffice 导出、poppler / Ghostscript / `pypdfium2` 渲染回退和 `pypdf` 文本回退按相同接口实现，但未在本地实跑。
-- 缩略总览依赖 `Pillow`（或 `PyMuPDF`），都缺失时跳过并记录，不影响其余产物。
-- 图表区域靠版面几何识别，多子图或跨栏图可能需要手动指定裁剪范围或使用材料自带图片。
-- 本 Skill 不判断科学结论是否正确，只保证内容可定位到原文、版式可复核。
+### 诚实声明
+
+- 未运行平台的 3 个正式案例，也未生成任何平台分数；正式对照由平台执行。
+- 本地没有 LibreOffice，PDF/PNG 渲染路径只做了"缺渲染器"的降级测试；
+  有渲染器的环境会走 `soffice → pdftoppm → contact sheet` 的完整路径。
+- 文本高度是估算，最终以 PDF 渲染为准；图裁剪是候选，必须目检。
+- `status` 会按实际情况写 `complete` 或 `partial`，残留项列入 `uncertainty`。
 
 ## 文件清单
 
-```text
-SKILL.md                       Skill 入口：用途、工作流、硬规则、异常速查
-scripts/common.py              文本度量、字号阶梯、字体回退、颜色对比度、PDF 工具
-scripts/inspect_case.py        环境、输入文件与模板结构（母版/版式/占位符/主题）
-scripts/extract_assets.py      论文分页文本、图表区域裁剪、图表索引
-scripts/crop_figure.py         按页码与位置手动裁剪图表，可写入图表索引
-scripts/make_plan.py           行式大纲转内容计划（按行号报错）
-scripts/build_deck.py          按计划构建 pptx（克隆/版式、占位符填充、单图/多图、表格、页码）
-scripts/check_deck.py          模板继承、越界、变形、溢出、数字溯源、图号引用等核验
-scripts/export_deck.py         pptx → PDF → PNG（多引擎回退），并比对页数、标题与字体
-scripts/contact_sheet.py       逐页图拼成缩略总览
-scripts/run_pipeline.py        串起构建、检查、导出并生成 result.json
-references/content-plan.md     内容计划的字段说明与写作规则
-references/outline-format.md   行式大纲的语法说明
-references/rules.md            字号阶梯、模板继承、图表、字体规则，核验清单与异常处理
-examples/make_demo_inputs.py   生成示例模板、示例图与示例计划
-examples/example.md            最小调用示例（输入、命令、示意输出，均标注为示例）
-GITHUB_URL.txt                 本作品的 GitHub 公开仓库地址
 ```
+SKILL.md                     Agent 入口与七步流程
+README.md                    使用说明、依赖、测试、限制
+references/output-schema.md  outline.json / result.json / case 数据模式
+references/adaptation-rules.md  映射、容量阶梯、字体颜色、图表、批量一致性
+references/content-playbook.md  论文主线、页型配方、标题/要点/讲稿写法
+references/exceptions.md     异常码与处置
+scripts/ppt_common.py        共享库
+scripts/inspect_template.py  模板能力清单
+scripts/parse_materials.py   材料索引
+scripts/extract_figures.py   PDF 裁图
+scripts/build_deck.py        模板内装配
+scripts/edit_deck.py         改编既有 deck
+scripts/render_preview.py    PDF/PNG/contact sheet
+scripts/check_deck.py        整册审计
+scripts/verify_evidence.py   证据核验
+scripts/check_result.py      契约校验
+scripts/final_check.py       一条命令跑完三项验收
+scripts/contact_sheet.py     拼图
+requirements.txt             依赖与安装说明
+examples/outline.example.json  最小 outline（示意）
+examples/run_example.md      调用示例（示意输出已标注）
+examples/local_ab_comparison.json  合成 A/B 对照（非正式评测）
+```
+
+## GitHub
+
+本题作品的公开仓库链接见 `GITHUB_URL.txt`（提交前用未登录浏览器验证可打开）。

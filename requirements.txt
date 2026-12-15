@@ -1,0 +1,14 @@
+# Core (required)
+python-pptx>=1.0
+Pillow>=10
+lxml>=4.9
+
+# PDF text/figure extraction (one of the two is enough)
+pymupdf>=1.24
+# or Poppler: pdftotext / pdftoppm / pdffonts on PATH
+
+# Rendering (optional but needed for PDF/PNG preview)
+# LibreOffice (soffice) must be installed on the machine; it is not a pip package.
+
+# Development only (not needed at runtime)
+# pyyaml

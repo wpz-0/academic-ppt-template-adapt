@@ -1,225 +1,336 @@
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Step 4: verify the built deck against the template, the plan, the source text and
-the export. Machine checks only; they cannot certify the science or the design taste.
+"""check_deck.py - whole-deck consistency and template-inheritance audit.
 
-    python check_deck.py --deck deck.pptx --template template.pptx --plan plan.json \
-         --out out_dir [--source-text work/source_text] [--export-report export_report.json]
+Usage:
+    python check_deck.py deck.pptx --out check_report.json \
+        [--template template.pptx] [--pdf deck.pdf] [--previews previews/] \
+        [--floor-title 20] [--floor-body 14] [--floor-caption 10]
 
-Writes <out>/checks.json and prints one line per warning / failure.
+Checks (each finding: slide, shape, code, severity, message, fix):
+  OVERFLOW_EST          estimated text height exceeds the text box (CJK-aware)
+  FONT_SIZE_FLOOR       a run is below the readability floor for its role
+  FONT_OVERRIDE         a run names a font (breaks theme inheritance)
+  COLOR_OVERRIDE        a run carries a hardcoded srgb color
+  CONTRAST_LOW          effective text/background contrast < 4.5:1
+  IMAGE_DISTORTION      displayed aspect deviates >3% from the (cropped) source
+  MISSING_TITLE         layout provides a title but the slide has none
+  TITLE_TOO_LONG        title > 60 chars (likely wraps to 3+ lines)
+  DUPLICATE_TITLE       same title on two content slides
+  MISSING_NOTES         no speaker notes
+  LAYOUT_UNUSED         template layouts never used (informational)
+  PDF_PAGE_MISMATCH     PDF page count != slide count
+  PDF_FONT_SUBSTITUTION a PDF font is not embedded / is a fallback family
+  BLANK_PAGE            a rendered page is almost entirely white
+
+Exit codes: 0 no error-level findings, 1 errors found, 2 unreadable input.
 """
+from __future__ import annotations
+
 import argparse
+import json
+import os
 import re
+import subprocess
 import sys
-from collections import Counter
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import common as C  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-REF = re.compile(r"(?:Figure|Fig\.?|FIG\.?|Table|TABLE|Tab\.|图|表)\s*\.?\s*\d+[A-Za-z]?", re.I)
-NUM = re.compile(r"(?<![A-Za-z_\d.])\d+(?:[.,]\d+)*(?:\s?%|％)?")
-COVER_ROLES = ("cover",)
-
-
-def norm_label(s):
-    """'Figure 1' / 'Fig.1' / '图 1' -> 'fig.1'; 'Table 2' / '表 2' -> 'tab.2'."""
-    s = re.sub(r"\s+", "", s).lower()
-    s = re.sub(r"^(figure|fig\.?|fig|\u56fe)", "fig.", s)
-    return re.sub(r"^(table|tab\.?|tab|\u8868)", "tab.", s)
+from ppt_common import (  # noqa: E402
+    BODY_TYPES, DEFAULT_FLOORS, contrast_ratio, effective_geometry, effective_size_pt,
+    effective_text_color, emu_to_pt, estimate_text_height_pt, force_utf8_stdout,
+    layout_caps, master_text_styles, open_pptx, ph_type_name, picture_native_size,
+    slide_background_hex, slide_text, slide_title_text, theme_of, write_json,
+    wrap_lines,
+)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--deck", required=True)
-    ap.add_argument("--template", required=True)
-    ap.add_argument("--plan", required=True)
-    ap.add_argument("--out", required=True)
-    ap.add_argument("--source-text")
-    ap.add_argument("--export-report")
-    a = ap.parse_args()
-    from pptx import Presentation
-    out = Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
-    passed, warn, fail = [], [], []
-    deck, tpl = Presentation(str(a.deck)), Presentation(str(a.template))
-    plan = C.load_json(a.plan) or {}
-    spec = plan.get("slides") or []
-    sw, sh = deck.slide_width, deck.slide_height
-    tpl_layouts = set(l.name for m in tpl.slide_masters for l in m.slide_layouts)
-    tpl_size = (round(tpl.slide_width / C.IN, 2), round(tpl.slide_height / C.IN, 2))
-    deck_size = (round(sw / C.IN, 2), round(sh / C.IN, 2))
-    if tpl_size == deck_size:
-        passed.append("slide size kept from template: %.1fx%.1fin" % tpl_size)
-    else:
-        fail.append("slide size changed: template %s vs deck %s" % (tpl_size, deck_size))
-    roles = Counter((s.get("role") or "content") for s in spec)
-    pages = []
-    fig_ids, all_text, noteless, no_evidence, inherited = [], [], [], [], 0
-    min_dpi, distorted, outside, overflows = [], [], [], []
-    sizes = {"title": [], "body": [], "caption": []}
-    faces = set()
-    for i, slide in enumerate(deck.slides):
-        s = spec[i] if i < len(spec) else {}
-        role = s.get("role") or "content"
-        if slide.slide_layout.name in tpl_layouts:
-            inherited += 1
-        page = {"slide": i + 1, "id": s.get("id"), "role": role, "layout": slide.slide_layout.name,
-                "title": s.get("title"), "overflow": [], "images": [], "flags": []}
-        text_parts = []
-        for shp in slide.shapes:
-            try:
-                l, t, w, h = shp.left or 0, shp.top or 0, shp.width or 0, shp.height or 0
-            except Exception:
-                continue
-            if l < -C.IN // 20 or t < -C.IN // 20 or l + w > sw + C.IN // 20 or t + h > sh + C.IN // 20:
-                outside.append({"slide": i + 1, "shape": shp.name})
-            if shp.has_text_frame and shp.text_frame.text.strip():
-                text = shp.text_frame.text
-                text_parts.append(text)
-                need = C.frame_need_pt(shp.text_frame, C.in_(w - shp.text_frame.margin_left - shp.text_frame.margin_right) * 72)
-                have = C.in_(h - shp.text_frame.margin_top - shp.text_frame.margin_bottom) * 72
-                if need > have * 1.02:
-                    page["overflow"].append({"shape": shp.name, "need_pt": round(need), "have_pt": round(have)})
-                name = shp.name.lower()
-                key = "caption" if "caption" in name else ("title" if shp == slide.shapes.title else "body")
-                for p in shp.text_frame.paragraphs:
-                    for r in p.runs:
-                        if r.font.size:
-                            sizes[key].append(round(r.font.size.pt))
-                        if r.font.name:
-                            faces.add(r.font.name)
-            if shp.shape_type == 13:  # picture
-                try:
-                    iw, ih = shp.image.size
-                    shown = w / float(h)
-                    native = iw / float(ih)
-                    # crops change the visible ratio: compare the visible area
-                    cw = 1 - (shp.crop_left or 0) - (shp.crop_right or 0)
-                    ch = 1 - (shp.crop_top or 0) - (shp.crop_bottom or 0)
-                    vis_native = (iw * cw) / float(ih * ch) if cw and ch else native
-                    dev = abs(shown / vis_native - 1) * 100
-                    dpi = iw * cw / (w / float(C.IN))
-                    page["images"].append({"shape": shp.name, "distortion_pct": round(dev, 2),
-                                           "effective_dpi": round(dpi), "native_px": [iw, ih]})
-                    if dev > 2:
-                        distorted.append({"slide": i + 1, "shape": shp.name, "pct": round(dev, 1)})
-                    if dpi < 96:
-                        min_dpi.append({"slide": i + 1, "shape": shp.name, "dpi": round(dpi)})
-                    m = re.match(r"Figure:\s*(.+)", shp.name)
-                    if m:
-                        fig_ids.append(m.group(1).strip())
-                except Exception:
-                    pass
-        if page["overflow"]:
-            overflows.extend([dict(x, slide=i + 1) for x in page["overflow"]])
-        joined = "\n".join(text_parts)
-        clean = " ".join(w for w in joined.split() if "/" not in w and not w.lower().endswith(
-            (".png", ".jpg", ".jpeg", ".svg", ".pdf", ".eps")))  # file paths are not figure numbers
-        all_text.append(joined)
-        for m in REF.finditer(clean):
-            if not re.search(r"\d", m.group(0)):
-                continue
-            label = norm_label(m.group(0))
-            ids = [norm_label(f) for f in fig_ids]
-            if label not in ids:
-                page["flags"].append("figure mentioned but not shown/captioned on any slide: %s" % m.group(0))
-        has_notes = slide.has_notes_slide and bool(slide.notes_slide.notes_text_frame.text.strip())
+def _iter_runs(shape):
+    if not getattr(shape, "has_text_frame", False) or not shape.has_text_frame:
+        return
+    for p in shape.text_frame.paragraphs:
+        for r in p.runs:
+            if r.text.strip():
+                yield p, r
+
+
+def _role_of_shape(shape, slide):
+    name = (shape.name or "").upper()
+    if (name.startswith("PPTX_FURNITURE") or name.startswith("PPTX_EVIDENCE")
+            or name.startswith("PPTX_CAPTION") or name.startswith("PPTX_MARKER")):
+        return "caption"
+    try:
+        if shape == slide.shapes.title:
+            return "title"
+    except Exception:  # noqa: BLE001
+        pass
+    t = ph_type_name(shape) if shape.is_placeholder else ""
+    if t == "TITLE" or t == "CENTER_TITLE":
+        return "title"
+    if t in ("FOOTER", "SLIDE_NUMBER", "DATE"):
+        return "caption"
+    return "body"
+
+
+def _picture_aspect(shape):
+    try:
+        nw, nh = shape.image.size
+    except Exception:  # noqa: BLE001
+        return None, None
+    cl, cr = shape.crop_left or 0, shape.crop_right or 0
+    ct, cb = shape.crop_top or 0, shape.crop_bottom or 0
+    eff_w = nw * (1 - cl - cr)
+    eff_h = nh * (1 - ct - cb)
+    if not eff_h or not shape.height:
+        return None, None
+    return (eff_w / eff_h), (shape.width / shape.height)
+
+
+def check_deck(prs, template_prs=None, pdf=None, previews=None, floors=None):
+    floors = floors or DEFAULT_FLOORS
+    findings = []
+    metrics = {"slides": len(prs.slides), "layouts_used": {}, "runs": 0,
+               "size_overrides": 0, "font_overrides": 0, "color_overrides": 0,
+               "pictures": 0, "notes_missing": 0}
+    template_layouts = set()
+    if template_prs is not None:
+        for m in template_prs.slide_masters:
+            for lay in m.slide_layouts:
+                template_layouts.add(lay.name)
+
+    titles = {}
+    for i, slide in enumerate(prs.slides, 1):
+        layout = slide.slide_layout
+        master = layout.slide_master if layout is not None else None
+        styles = master_text_styles(master) if master is not None else {}
+        themes = {t["master"]: t for t in theme_of(prs)}
+        colors = (themes.get(master.name or "Slide Master") or {}).get("colors", {}) if master else {}
+        bg = slide_background_hex(slide, master, colors) if master else "#FFFFFF"
+        metrics["layouts_used"][layout.name if layout else "?"] = \
+            metrics["layouts_used"].get(layout.name if layout else "?", 0) + 1
+
+        if layout is not None and layout_caps(layout)["has_title"] and not slide_title_text(slide).strip():
+            findings.append({"slide": i, "code": "MISSING_TITLE", "severity": "error",
+                             "message": "layout provides a title but the slide has none",
+                             "fix": "write a one-sentence claim into the title placeholder"})
+        title = slide_title_text(slide).strip()
+        if title:
+            if len(title) > 60:
+                findings.append({"slide": i, "code": "TITLE_TOO_LONG", "severity": "warn",
+                                 "message": "title is %d chars" % len(title),
+                                 "fix": "shorten to one speakable claim (<= 40 chars ideal)"})
+            if title in titles:
+                findings.append({"slide": i, "code": "DUPLICATE_TITLE", "severity": "warn",
+                                 "message": "same title as slide %d" % titles[title],
+                                 "fix": "differentiate the page claim"})
+            titles[title] = i
+
+        has_notes = bool(slide.has_notes_slide and slide.notes_slide.notes_text_frame.text.strip())
         if not has_notes:
-            noteless.append(i + 1)
-        if role not in COVER_ROLES + ("ending",) and not (s.get("evidence") or []):
-            no_evidence.append(i + 1)
-        pages.append(page)
-    # ---- numbers grounded in the source text
-    ungrounded = []
-    if a.source_text and Path(a.source_text).is_dir():
-        src = ""
-        for p in sorted(Path(a.source_text).glob("*.txt")):
-            src += C.read_text(p) + "\n"
-        norm = lambda x: re.sub(r"\s+", "", x).replace("％", "%")  # noqa: E731
-        src_n = norm(src)
-        for i, txt in enumerate(all_text):
-            if i < len(spec) and (spec[i].get("role") == "cover"):
-                continue  # cover dates / names are not paper facts
-            for n in set(m.group(0) for m in NUM.finditer(txt)):
-                key = norm(n)
-                if key in src_n or key.replace(",", "") in src_n.replace(",", ""):
+            metrics["notes_missing"] += 1
+            findings.append({"slide": i, "code": "MISSING_NOTES", "severity": "warn",
+                             "message": "no speaker notes", "fix": "add the talking script + evidence block"})
+
+        for shape in slide.shapes:
+            is_picture = shape.shape_type == 13
+            if not is_picture:
+                try:
+                    shape.image  # PlaceholderPicture exposes .image
+                    is_picture = True
+                except Exception:  # noqa: BLE001
+                    pass
+            if is_picture:
+                metrics["pictures"] += 1
+                native, shown = _picture_aspect(shape)
+                if native and shown and abs(native - shown) / max(native, 0.01) > 0.03:
+                    findings.append({"slide": i, "code": "IMAGE_DISTORTION", "severity": "error",
+                                     "message": "aspect %.3f -> %.3f" % (native, shown),
+                                     "fix": "insert with native aspect (fit) or center-crop, never stretch"})
+            if not getattr(shape, "has_text_frame", False) or not shape.has_text_frame:
+                continue
+            role = _role_of_shape(shape, slide)
+            paras = []
+            for p, r in _iter_runs(shape):
+                metrics["runs"] += 1
+                size = effective_size_pt(shape, p, r, layout, styles)
+                run_role = role
+                if (shape.name or "").startswith("PPTX_BODY_WITH_CAPTION") and r.font.size is not None \
+                        and abs(r.font.size.pt - floors["caption"]) < 0.2:
+                    run_role = "caption"
+                paras.append({"level": p.level, "text": r.text, "size_pt": size})
+                if size and size < floors.get(run_role, floors["body"]):
+                    findings.append({"slide": i, "shape": shape.name, "code": "FONT_SIZE_FLOOR",
+                                     "severity": "error",
+                                     "message": "%.1fpt < %.1fpt floor (%s)" % (size, floors.get(run_role, 14), run_role),
+                                     "fix": "raise to the floor and trim/split content instead"})
+                fo = None
+                from pptx.oxml.ns import qn
+                rpr = r._r.find(qn("a:rPr"))
+                if rpr is not None:
+                    for tag in ("a:latin", "a:ea", "a:cs"):
+                        el = rpr.find(qn(tag))
+                        if el is not None and el.get("typeface"):
+                            fo = el.get("typeface")
+                            break
+                    if fo:
+                        metrics["font_overrides"] += 1
+                        findings.append({"slide": i, "shape": shape.name, "code": "FONT_OVERRIDE",
+                                         "severity": "warn", "message": "run names font %s" % fo,
+                                         "fix": "remove the font name so the theme font is inherited"})
+                    fill = rpr.find(qn("a:solidFill"))
+                    srgb = fill.find(qn("a:srgbClr")) if fill is not None else None
+                    if srgb is not None and srgb.get("val"):
+                        metrics["color_overrides"] += 1
+                        findings.append({"slide": i, "shape": shape.name, "code": "COLOR_OVERRIDE",
+                                         "severity": "warn", "message": "hardcoded color #%s" % srgb.get("val"),
+                                         "fix": "use a theme color reference instead of srgbClr"})
+                if r.font.size is not None:
+                    metrics["size_overrides"] += 1
+                col = effective_text_color(r, shape, layout, master, colors)
+                ratio = contrast_ratio(col, bg) if col and bg else None
+                if ratio is not None and ratio < 4.5:
+                    findings.append({"slide": i, "shape": shape.name, "code": "CONTRAST_LOW",
+                                     "severity": "warn", "message": "contrast %.2f:1 (%s on %s)" % (ratio, col, bg),
+                                     "fix": "rebuild with --fix-contrast or change the theme pair"})
+            if paras:
+                _, _, gw, gh = effective_geometry(shape, layout, master)
+                # a zero-height title placeholder is auto-fit in PowerPoint: it grows
+                # to one line, so overflow cannot be judged from its stored height
+                if role == "title" and (not gh or gh < 152400):
                     continue
-                ungrounded.append({"slide": i + 1, "number": n})
-    elif a.source_text:
-        warn.append("source text folder not found: %s (number grounding skipped)" % a.source_text)
-    # ---- export report
-    export = C.load_json(a.export_report) if a.export_report else None
-    if export:
-        if export.get("status") == "export_failed" or not export.get("engine"):
-            fail.append("export failed: %s" % "; ".join(export.get("messages") or ["no engine"]))
-        elif not export.get("page_count_consistent"):
-            fail.append("pptx/pdf/png page count mismatch: %s" % [export.get(k) for k in ("pptx_slides", "pdf_pages", "png_count")])
-        else:
-            passed.append("pptx, PDF and PNG agree on page count (%s, engine %s)" % (export.get("pptx_slides"), export.get("engine")))
-        if export.get("titles_missing_in_pdf"):
-            fail.append("titles missing in PDF render: %s" % export["titles_missing_in_pdf"])
-        if export.get("pdf_fonts_not_declared_in_pptx"):
-            warn.append("fonts in PDF not declared in pptx (possible substitution): %s" % export["pdf_fonts_not_declared_in_pptx"])
-        if export.get("declared_fonts_not_in_pdf"):
-            warn.append("declared fonts absent from PDF (unused or substituted): %s" % export["declared_fonts_not_in_pdf"])
-    else:
-        warn.append("no export report: rendering consistency not verified")
-    # ---- story / structure
-    if len(deck.slides) != len(spec):
-        fail.append("deck has %d slides, plan has %d" % (len(deck.slides), len(spec)))
-    missing_roles = [r for r in ("cover", "method" if "method" in roles else None, "result", "conclusion") if r and r not in roles]
-    if missing_roles:
-        warn.append("story roles not present: %s" % missing_roles)
-    if roles.get("figure") or fig_ids:
-        passed.append("%d figures placed with source captions" % len(fig_ids))
-    else:
-        warn.append("no figure slides: the deck cites no figure")
-    passed.append("%d/%d slides inherit a template layout" % (inherited, len(deck.slides)))
-    if inherited != len(deck.slides):
-        fail.append("%d slides do not use a template layout" % (len(deck.slides) - inherited))
-    if noteless:
-        warn.append("slides without speaker notes: %s" % noteless)
-    if no_evidence:
-        warn.append("content slides without an evidence locator: %s" % no_evidence)
-    if outside:
-        fail.append("shapes outside the slide: %s" % outside)
-    if overflows:
-        warn.append("possible text overflow (estimated): %s" % [(o["slide"], o["shape"]) for o in overflows])
-    if distorted:
-        fail.append("distorted pictures: %s" % distorted)
-    if min_dpi:
-        warn.append("pictures below 96 dpi: %s" % min_dpi)
-    for p in pages:
-        for f in p["flags"]:
-            warn.append("slide %d: %s" % (p["slide"], f))
-    if ungrounded:
-        warn.append("%d numbers not found verbatim in the source text: %s" % (
-            len(ungrounded), sorted(set("%s@%d" % (u["number"], u["slide"]) for u in ungrounded))[:12]))
-    unknown = [f for f in sorted(faces) if C.font_installed(f) is False]
-    if unknown:
-        warn.append("typefaces not installed here (export may substitute): %s" % unknown)
-    if C.cjk_font_installed() is False and any(C.is_cjk(c) for t in all_text for c in t):
-        warn.append("no East-Asian typeface is installed here: Chinese text may render as empty boxes")
-    ladder = {k: sorted(set(v)) for k, v in sizes.items() if v}
-    spread = {k: (max(v) - min(v)) for k, v in sizes.items() if v}
-    if spread.get("title", 0) > 8:
-        warn.append("title sizes vary by %dpt across the deck (%s)" % (spread["title"], ladder["title"]))
-    rep = {"deck": str(a.deck), "template": str(a.template), "status": "fail" if fail else ("warn" if warn else "pass"),
-           "passed": passed, "warnings": warn, "failures": fail, "slides": pages,
-           "font_sizes_pt": ladder, "typefaces": sorted(faces),
-           "counts": {"slides": len(deck.slides), "figures": len(fig_ids), "overflow_shapes": len(overflows),
-                      "ungrounded_numbers": len(ungrounded), "ungrounded": ungrounded[:40],
-                      "template_layout_slides": inherited}}
-    C.save_json(rep, out / "checks.json")
-    print("CHECK %s  passed=%d warnings=%d failures=%d" % (rep["status"].upper(), len(passed), len(warn), len(fail)))
-    for x in passed:
-        print("  ok   " + x)
-    for x in warn:
-        print("  warn " + x)
-    for x in fail:
-        print("  FAIL " + x)
-    sys.exit(1 if fail else 0)
+                est, avail, _ = estimate_text_height_pt(
+                    paras, gw or shape.width, gh or shape.height, styles)
+                is_furniture = (shape.name or "").upper().startswith("PPTX_FURNITURE")
+                if est > avail * 1.05 and not is_furniture:
+                    findings.append({"slide": i, "shape": shape.name, "code": "OVERFLOW_EST",
+                                     "severity": "error",
+                                     "message": "estimated %.0fpt in %.0fpt box (%.0f%%)" % (
+                                         est, avail, 100 * est / max(avail, 1)),
+                                     "fix": "trim bullets, lower level count, shrink to the floor, or split the page"})
+
+    if template_prs is not None and template_layouts:
+        unused = sorted(template_layouts - set(metrics["layouts_used"]))
+        for name in unused:
+            findings.append({"slide": None, "code": "LAYOUT_UNUSED", "severity": "info",
+                             "message": "template layout never used: %s" % name,
+                             "fix": "use it for its matching page role, or note why it is unsuitable"})
+
+    if pdf and os.path.isfile(pdf):
+        pdf_pages = _pdf_page_count(pdf)
+        if pdf_pages is not None and pdf_pages != len(prs.slides):
+            findings.append({"slide": None, "code": "PDF_PAGE_MISMATCH", "severity": "error",
+                             "message": "PDF has %d pages, deck has %d slides" % (pdf_pages, len(prs.slides)),
+                             "fix": "re-export the PDF from the final pptx"})
+        fonts = _pdf_fonts(pdf)
+        metrics["pdf_fonts"] = fonts
+        not_embedded = [f for f in fonts if f.get("embedded") is False]
+        if not_embedded:
+            findings.append({"slide": None, "code": "PDF_FONT_SUBSTITUTION", "severity": "warn",
+                             "message": "non-embedded PDF fonts: %s" % ", ".join(
+                                 f["name"] for f in not_embedded[:5]),
+                             "fix": "install the template fonts or embed them before export"})
+
+    if previews and os.path.isdir(previews):
+        blanks = []
+        for name in sorted(os.listdir(previews)):
+            if not name.lower().endswith((".png", ".jpg")):
+                continue
+            try:
+                ratio = _ink_ratio(os.path.join(previews, name))
+            except Exception:  # noqa: BLE001
+                continue
+            if ratio is not None and ratio < 0.002:
+                blanks.append(name)
+        if blanks:
+            findings.append({"slide": None, "code": "BLANK_PAGE", "severity": "warn",
+                             "message": "blank rendered pages: %s" % ", ".join(blanks[:5]),
+                             "fix": "inspect these slides; content may be white-on-white or missing"})
+
+    errors = [f for f in findings if f["severity"] == "error"]
+    warnings = [f for f in findings if f["severity"] == "warn"]
+    return {"passed": not errors, "metrics": metrics, "findings": findings,
+            "summary": {"errors": len(errors), "warnings": len(warnings),
+                        "info": len([f for f in findings if f["severity"] == "info"])}}
+
+
+def _pdf_page_count(pdf):
+    try:
+        import fitz
+        doc = fitz.open(pdf)
+        n = doc.page_count
+        doc.close()
+        return n
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        out = subprocess.run(["pdfinfo", pdf], capture_output=True, text=True, timeout=20)
+        m = re.search(r"Pages:\s+(\d+)", out.stdout or "")
+        return int(m.group(1)) if m else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _pdf_fonts(pdf):
+    fonts = []
+    try:
+        out = subprocess.run(["pdffonts", pdf], capture_output=True, text=True, timeout=20)
+        for line in (out.stdout or "").splitlines()[2:]:
+            parts = line.split()
+            if len(parts) >= 5:
+                fonts.append({"name": parts[0], "type": parts[1],
+                              "embedded": parts[3].lower() == "yes",
+                              "subset": parts[4].lower() == "yes"})
+    except Exception:  # noqa: BLE001
+        pass
+    return fonts
+
+
+def _ink_ratio(path):
+    from PIL import Image
+    with Image.open(path) as im:
+        im = im.convert("L")
+        im.thumbnail((400, 400))
+        hist = im.histogram()
+        total = sum(hist)
+        non_white = sum(hist[:245])
+        return non_white / total if total else None
+
+
+def main(argv=None):
+    force_utf8_stdout()
+    ap = argparse.ArgumentParser(description="Whole-deck consistency audit")
+    ap.add_argument("deck")
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--template", default=None)
+    ap.add_argument("--pdf", default=None)
+    ap.add_argument("--previews", default=None)
+    ap.add_argument("--floor-title", type=float, default=DEFAULT_FLOORS["title"])
+    ap.add_argument("--floor-body", type=float, default=DEFAULT_FLOORS["body"])
+    ap.add_argument("--floor-caption", type=float, default=DEFAULT_FLOORS["caption"])
+    args = ap.parse_args(argv)
+    try:
+        prs = open_pptx(args.deck)
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"status": "error", "reason": str(exc)}, ensure_ascii=False))
+        return 2
+    tpl = None
+    if args.template and os.path.isfile(args.template):
+        try:
+            tpl = open_pptx(args.template)
+        except Exception:  # noqa: BLE001
+            tpl = None
+    report = check_deck(prs, tpl, args.pdf, args.previews,
+                        {"title": args.floor_title, "body": args.floor_body,
+                         "caption": args.floor_caption})
+    if args.out:
+        write_json(args.out, report)
+    print(json.dumps({"passed": report["passed"], "summary": report["summary"],
+                      "metrics": {k: v for k, v in report["metrics"].items()
+                                  if k in ("slides", "runs", "size_overrides", "font_overrides",
+                                           "color_overrides", "pictures", "notes_missing")},
+                      "out": args.out}, ensure_ascii=False, indent=2))
+    return 0 if report["passed"] else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
