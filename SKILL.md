@@ -36,9 +36,9 @@ $PY $SKILL_DIR/scripts/inspect_case.py --input-dir /input --out $WORK [--templat
 $PY $SKILL_DIR/scripts/extract_assets.py --input-dir /input --out $WORK [--pdf 论文.pdf]
 ```
 
-输出 `$WORK/source_text/page_NNN.txt`（按页文本，页码即定位依据）、`$WORK/figures/`（论文图表裁剪图）、`$WORK/figures_index.json`（图表号、页码、图注、文件路径）。阅读全文文本，确定研究问题、方法、结果、限制。
+输出 `$WORK/source_text/page_NNN.txt`（按页文本，页码即定位依据）、`$WORK/figures/`（论文图表裁剪图）、`$WORK/figures_index.json`（图表号、页码、图注、文件路径）。阅读全文文本，确定研究问题、方法、结果、限制。自动识别漏掉或裁错的图表，用 `$PY $SKILL_DIR/scripts/crop_figure.py --pdf 论文.pdf --page 页码 --box 左,上,右,下 --out 图片路径 --label 图号` 按位置手动裁剪（四个数是页面上的比例；先不带 `--box` 渲染整页看清位置）。
 
-**第 3 步 写内容计划** `content_plan.json`（字段与写法见 [references/content-plan.md](references/content-plan.md)）。这是你唯一需要创作的文件：每页一句主张、要点、图表引用、讲稿、证据定位。
+**第 3 步 写内容计划**：推荐先写行式大纲 `outline.txt`（每页 6～8 行，不用写 JSON；格式见 [references/outline-format.md](references/outline-format.md)），再转换并校验：`$PY $SKILL_DIR/scripts/make_plan.py outline.txt --out content_plan.json`。也可以直接写 `content_plan.json`（字段见 [references/content-plan.md](references/content-plan.md)）。这是你唯一需要创作的文件：每页一句主张、要点、图表引用、讲稿、证据定位。同一页写两条以上 `figure:` 即为多图并排。
 
 **第 4 步 构建、检查、导出（一条命令）**
 
@@ -47,9 +47,9 @@ $PY $SKILL_DIR/scripts/run_pipeline.py --template 模板.pptx --plan content_pla
     --out $OUT --work $WORK --case /input/case.json --source-text $WORK/source_text
 ```
 
-生成 `$OUT/deck.pptx`、`deck.pdf`、`png/slide-NNN.png`、`checks.json`、`build_report.json`、`changelog.json`（逐页版式变更记录）、`result.json`。脚本会：克隆模板页或按版式新建、把内容写入正确的占位符、按字号阶梯适配溢出、等比放置图表并写图注与来源、处理缺失字体、统一页码页脚、删除空占位符。
+生成 `$OUT/deck.pptx`、`deck.pdf`、`png/slide-NNN.png`、`contact/contact-NN.png`（整册缩略总览，每张 6 页）、`checks.json`、`build_report.json`、`changelog.json`（逐页版式变更记录）、`result.json`。脚本会：克隆模板页或按版式新建、把内容写入正确的占位符、按字号阶梯适配溢出、等比放置图表（单图、左文右图或多图并排）并写图注与来源、处理缺失字体、统一页码页脚、删除空占位符。
 
-**第 5 步 看图核对**：逐张查看 `png/slide-NNN.png`，并读终端输出的 `FAIL` / `warn`。重点看：文字是否溢出或被遮挡、图表是否变形或过小、标题层级是否一致、封面到结论是否齐全。需要修改时**只改 `content_plan.json`**（精简要点、拆页、换版式名、改图），再跑第 4 步。最多循环 2 轮；仍有问题的页在计划的 `uncertainty` 中写明。
+**第 5 步 看图核对**：先逐张查看总览图 `contact/contact-NN.png`，发现可疑页再打开对应的 `png/slide-NNN.png` 放大核对，并读终端输出的 `FAIL` / `warn`。重点看：文字是否溢出或被遮挡、图表是否变形或过小、标题层级是否一致、封面到结论是否齐全。需要修改时**只改 `content_plan.json`**（精简要点、拆页、换版式名、改图），再跑第 4 步。最多循环 2 轮；仍有问题的页在计划的 `uncertainty` 中写明。
 
 **第 6 步 收尾**：确认 `result.json` 的 `status`（`complete` / `partial` / `failed`）与实际情况一致，`case_id` 正确，`uncertainty`、`limitations` 写清未解决项。若 `case.json` 有 `output_contract`，其字段已按别名填入 `output_contract`，未能对应的字段列在 `unfilled_contract_fields`，请手动补上。
 
@@ -72,12 +72,15 @@ $PY $SKILL_DIR/scripts/run_pipeline.py --template 模板.pptx --plan content_pla
 | 图表文件缺失/不支持 | 记录原因，页面保留图注与来源并写明「图缺失」，状态标 `partial` |
 | 导出失败 | 查看 `export_report.json` 的 `messages`；保留 pptx，`status` 标 `partial` 并说明未能渲染 |
 | python-pptx 不可用（降级路径） | 仍完成第 1～3 步，输出 `content_plan.json`、`figures_index.json`、`result.json`（`status: "failed"`，写明依赖缺失），不伪造 pptx |
+| 论文读不到文本 | 没有 PDF 文本工具时，用你自带的文件阅读工具读 PDF，并把用到的原文按页写入 `$WORK/source_text/page_NNN.txt`，在 `uncertainty` 说明 |
+| 逐页 PNG 没有生成 | 看 `export_report.json` 的 `messages`；环境有 poppler、Ghostscript 或 `pypdfium2` 时重跑第 4 步即可；仍没有则只交付 pptx 和 PDF，状态标 `partial` |
+| 中文显示为方框 | 运行环境缺少中文字体，在 `uncertainty` 写明，并建议安装 Noto Sans CJK 后重新导出 |
 
 完整说明见 [references/rules.md](references/rules.md)。
 
 ## 文件与示例
 
-- `scripts/inspect_case.py` 环境与模板结构；`extract_assets.py` 素材提取；`build_deck.py` 构建；`check_deck.py` 核验；`export_deck.py` 导出比对；`run_pipeline.py` 串起后四步并生成 `result.json`。
+- `scripts/inspect_case.py` 环境与模板结构；`extract_assets.py` 素材提取，`crop_figure.py` 手动裁剪图表；`make_plan.py` 大纲转内容计划；`build_deck.py` 构建；`check_deck.py` 核验；`export_deck.py` 导出比对；`contact_sheet.py` 生成总览图；`run_pipeline.py` 串起构建、核验、导出并生成 `result.json`。
 - 最小调用示例（输入、命令、示意输出，均为示例而非测评结果）：[examples/example.md](examples/example.md)，可用 `examples/make_demo_inputs.py` 在本机复现。
 
 ## 限制
